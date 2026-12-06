@@ -319,9 +319,15 @@ const server = http.createServer((req, res) => {
     const device = u.searchParams.get('device') || 'default';
 
     if (u.pathname === '/api/analytics/overview' && req.method === 'GET') {
+      const granularity = u.searchParams.get('granularity') || 'week';
       const range = u.searchParams.get('range') || '3M';
       const sport = u.searchParams.get('sport') || 'run';
-      return achievements.getOverview({ range, sport, device })
+      return achievements.getOverview({ granularity, range, sport, device })
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/analytics/records' && req.method === 'GET') {
+      return achievements.getTopRecords(device)
         .then((out) => store.json(res, 200, out))
         .catch((e) => store.json(res, 500, { error: e.message }));
     }

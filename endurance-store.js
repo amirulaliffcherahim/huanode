@@ -553,22 +553,35 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
     }
   }
 
-  // Downsampled scrub_series (~180-220 points max)
+  // Downsampled scrub_series & GPS track_points (~180-220 points max)
   const bucketCount = Math.min(200, Math.max(1, pts.length));
   const step = pts.length > bucketCount ? pts.length / bucketCount : 1;
   const scrubPoints = [];
+  const trackPoints = [];
   for (let b = 0; b < pts.length; b += step) {
-    const p = pts[Math.floor(b)];
+    const idx = Math.floor(b);
+    const p = pts[idx];
+    const gapSec = p.gap_mps > 0.5 ? S.round(1000 / p.gap_mps, 1) : null;
     scrubPoints.push({
       t_s: p.t_s,
       dist_m: p.dist_m,
       pace_sec_per_km: p.v_mps > 0.5 ? S.round(1000 / p.v_mps, 1) : null,
-      gap_sec_per_km: p.gap_mps > 0.5 ? S.round(1000 / p.gap_mps, 1) : null,
+      gap_sec_per_km: gapSec,
       hr_bpm: p.hr_bpm,
       alt_m: p.alt_m,
       cadence_spm: p.cadence_spm,
       hr_suspect: p.hr_suspect,
     });
+    if (latlng[idx] && Array.isArray(latlng[idx]) && latlng[idx].length >= 2) {
+      trackPoints.push([
+        S.round(latlng[idx][0], 5),
+        S.round(latlng[idx][1], 5),
+        p.t_s,
+        p.dist_m,
+        gapSec,
+        p.hr_bpm != null ? Math.round(p.hr_bpm) : null,
+      ]);
+    }
   }
 
   // Route signature (quantized start tile + bbox)
@@ -647,8 +660,12 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       effective_vo2max_calibrated: effVo2 ? effVo2.calibrated : null,
       vdot_pacing_accuracy: pacingAcc,
     },
-    best_efforts: S.scanBestEfforts(timeS, distM),
+    best_efforts: S.scanBestEfforts(timeS, distM, {
+      vdot: profile.vdot.current_vdot || 31,
+      isRaceEffort: Boolean(ann?.is_race_effort),
+    }),
     route_signature: routeSig,
+    track_points: trackPoints,
     scrub_series: {
       bucket_s: pts.length > 1 ? Math.max(10, Math.ceil(elapsedS / bucketCount)) : 0,
       points: scrubPoints,

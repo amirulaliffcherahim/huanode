@@ -269,39 +269,185 @@ async function buildAchievements(device = 'default') {
   return out;
 }
 
-async function getOverview({ range = '3M', sport = 'run', device = 'default' } = {}) {
+async function getOverview({
+  granularity = 'week',
+  range = '3M',
+  sport = 'run',
+  device = 'default',
+} = {}) {
   const index = await endurance.buildWorkoutIndex(device);
   const ach = await buildAchievements(device);
   const today = todayLocal();
   const thisMon = mondayOf(today);
-
-  const rangeWeeks =
-    range === '1W' ? 1 :
-    range === '1M' ? 5 :
-    range === '3M' ? 13 :
-    range === '6M' ? 26 :
-    range === '1Y' ? 52 : 13;
+  const thisYear = Number(today.slice(0, 4));
+  const thisMonth = today.slice(0, 7);
 
   const workouts = Object.values(index.workouts).filter((w) =>
     sport === 'all' ? true : w.sport_family === sport
   );
 
-  // Weekly bars
-  const byWeek = new Map();
-  for (let i = rangeWeeks - 1; i >= 0; i--) {
-    const mon = addDays(thisMon, -i * 7);
-    byWeek.set(mon, { week_start: mon, distance_m: 0, moving_s: 0, elev_gain_m: 0, count: 0, workout_ids: [] });
+  // Build Week / Month / Year bars
+  const bars = [];
+  if (granularity === 'year') {
+    const years = new Set([thisYear - 1, thisYear]);
+    for (const w of workouts) years.add(Number(w.local_date.slice(0, 4)));
+    for (const yr of [...years].sort((a, b) => a - b)) {
+      const prefix = String(yr);
+      const ws = workouts.filter((w) => w.local_date.startsWith(prefix));
+      bars.push({
+        label: prefix,
+        start: `${prefix}-01-01`,
+        distance_m: Math.round(ws.reduce((s, w) => s + (w.summary.distance_m || 0), 0)),
+        moving_s: Math.round(ws.reduce((s, w) => s + (w.summary.moving_s || 0), 0)),
+        elev_gain_m: S.round(ws.reduce((s, w) => s + (w.summary.elev_gain_m || 0), 0), 1),
+        count: ws.length,
+        workout_ids: ws.map((w) => w.canonical_id),
+      });
+    }
+  } else if (granularity === 'month') {
+    const nMonths = range === '3M' ? 3 : range === '6M' ? 6 : range === 'YTD' ? Number(today.slice(5, 7)) : range === 'ALL' ? 18 : 12;
+    const months = [];
+    let y = thisYear;
+    let m = Number(today.slice(5, 7));
+    for (let i = 0; i < nMonths; i++) {
+      months.unshift(`${y}-${String(m).padStart(2, '0')}`);
+      m--;
+      if (m === 0) { m = 12; y--; }
+    }
+    const mNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    for (const ym of months) {
+      const ws = workouts.filter((w) => w.local_date.startsWith(ym));
+      const mi = Number(ym.slice(5, 7)) - 1;
+      bars.push({
+        label: mNames[mi] || ym.slice(5),
+        start: `${ym}-01`,
+        distance_m: Math.round(ws.reduce((s, w) => s + (w.summary.distance_m || 0), 0)),
+        moving_s: Math.round(ws.reduce((s, w) => s + (w.summary.moving_s || 0), 0)),
+        elev_gain_m: S.round(ws.reduce((s, w) => s + (w.summary.elev_gain_m || 0), 0), 1),
+        count: ws.length,
+        workout_ids: ws.map((w) => w.canonical_id),
+      });
+    }
+  } else {
+    const rangeWeeks =
+      range === '1W' ? 1 :
+      range === '1M' ? 5 :
+      range === '3M' ? 13 :
+      range === '6M' ? 26 :
+      range === 'YTD' ? Math.max(1, Math.ceil((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${thisYear}-01-01T00:00:00Z`)) / (7 * 86400000))) :
+      range === 'ALL' ? 52 : 52;
+    const byWeek = new Map();
+    for (let i = rangeWeeks - 1; i >= 0; i--) {
+      const mon = addDays(thisMon, -i * 7);
+      byWeek.set(mon, {
+        label: mon.slice(5),
+        start: mon,
+        week_start: mon,
+        distance_m: 0,
+        moving_s: 0,
+        elev_gain_m: 0,
+        count: 0,
+        workout_ids: [],
+      });
+    }
+    for (const w of workouts) {
+      const mon = mondayOf(w.local_date);
+      const b = byWeek.get(mon);
+      if (!b) continue;
+      b.distance_m += Math.round(w.summary.distance_m || 0);
+      b.moving_s += Math.round(w.summary.moving_s || 0);
+      b.elev_gain_m = S.round(b.elev_gain_m + (w.summary.elev_gain_m || 0), 1);
+      b.count++;
+      b.workout_ids.push(w.canonical_id);
+    }
+    bars.push(...byWeek.values());
   }
+
+  // Day-of-Period Aligned Cumulative Curve (Day 1..N):
+  // Month view -> this month vs last month (Day 1..31, current capped at today Day k).
+  // YTD/Year view -> this year vs previous year (Day 1..365, sampled weekly/every 3d for compact chart, delta strictly at Day k).
+  const distByDay = new Map();
   for (const w of workouts) {
-    const mon = mondayOf(w.local_date);
-    const b = byWeek.get(mon);
-    if (!b) continue;
-    b.distance_m += w.summary.distance_m || 0;
-    b.moving_s += w.summary.moving_s || 0;
-    b.elev_gain_m += w.summary.elev_gain_m || 0;
-    b.count++;
-    b.workout_ids.push(w.canonical_id);
+    distByDay.set(w.local_date, (distByDay.get(w.local_date) || 0) + (w.summary.distance_m || 0) / 1000);
   }
+
+  function buildCumulativeMonth() {
+    const curY = thisYear;
+    const curM = Number(today.slice(5, 7));
+    const prevY = curM === 1 ? curY - 1 : curY;
+    const prevM = curM === 1 ? 12 : curM - 1;
+    const daysCur = new Date(Date.UTC(curY, curM, 0)).getUTCDate();
+    const daysPrev = new Date(Date.UTC(prevY, prevM, 0)).getUTCDate();
+    const totalDays = Math.max(daysCur, daysPrev);
+    const todayDay = Number(today.slice(8, 10));
+    const curKm = [];
+    const prevKm = [];
+    let cSum = 0;
+    let pSum = 0;
+    for (let d = 1; d <= totalDays; d++) {
+      const pDate = `${prevY}-${String(prevM).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      if (d <= daysPrev) pSum += distByDay.get(pDate) || 0;
+      prevKm.push(S.round(pSum, 2));
+      if (d <= todayDay) {
+        const cDate = `${curY}-${String(curM).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        cSum += distByDay.get(cDate) || 0;
+        curKm.push(S.round(cSum, 2));
+      }
+    }
+    const deltaKm = S.round((curKm[curKm.length - 1] || 0) - (prevKm[todayDay - 1] || 0), 1);
+    return {
+      mode: 'month',
+      current_label: thisMonth,
+      previous_label: `${prevY}-${String(prevM).padStart(2, '0')}`,
+      total_days: totalDays,
+      today_day: todayDay,
+      current_km: curKm,
+      previous_km: prevKm,
+      delta_km: deltaKm,
+    };
+  }
+
+  function buildCumulativeYtd() {
+    const startCur = Date.parse(`${thisYear}-01-01T00:00:00Z`);
+    const startPrev = Date.parse(`${thisYear - 1}-01-01T00:00:00Z`);
+    const todayDoy = Math.min(365, Math.floor((Date.parse(`${today}T00:00:00Z`) - startCur) / 86400000) + 1);
+    const curFull = [];
+    const prevFull = [];
+    let cSum = 0;
+    let pSum = 0;
+    for (let d = 1; d <= 365; d++) {
+      const pDate = new Date(startPrev + (d - 1) * 86400000).toISOString().slice(0, 10);
+      pSum += distByDay.get(pDate) || 0;
+      prevFull.push(S.round(pSum, 2));
+      if (d <= todayDoy) {
+        const cDate = new Date(startCur + (d - 1) * 86400000).toISOString().slice(0, 10);
+        cSum += distByDay.get(cDate) || 0;
+        curFull.push(S.round(cSum, 2));
+      }
+    }
+    const deltaKm = S.round((curFull[curFull.length - 1] || 0) - (prevFull[todayDoy - 1] || 0), 1);
+    // Sample every 3 days (<=122 pts) while preserving exact todayDoy endpoint
+    const sample = (arr, cap) => {
+      const out = [];
+      for (let i = 0; i < cap; i += 3) out.push(arr[i]);
+      if (cap > 0 && (cap - 1) % 3 !== 0) out.push(arr[cap - 1]);
+      return out;
+    };
+    return {
+      mode: 'ytd',
+      current_label: String(thisYear),
+      previous_label: String(thisYear - 1),
+      total_days: 365,
+      today_day: todayDoy,
+      current_km: sample(curFull, curFull.length),
+      previous_km: sample(prevFull, prevFull.length),
+      delta_km: deltaKm,
+    };
+  }
+
+  const cumulative = granularity === 'month' || range === '1M'
+    ? buildCumulativeMonth()
+    : buildCumulativeYtd();
 
   // Current week M-S 7-day strip
   const dayLabels = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
@@ -319,32 +465,79 @@ async function getOverview({ range = '3M', sport = 'run', device = 'default' } =
     });
   }
 
-  // 52-week heatmap (last 182 days = 26 weeks compact for mobile, or 364 days)
-  const distByDate = new Map();
-  for (const w of workouts) {
-    distByDate.set(w.local_date, (distByDate.get(w.local_date) || 0) + (w.summary.distance_m || 0));
-  }
   const heatmap = [];
-  const startHeat = addDays(thisMon, -25 * 7); // 26 weeks = 182 days (clean mobile grid)
+  const startHeat = addDays(thisMon, -25 * 7);
   for (let d = startHeat; d <= today; d = addDays(d, 1)) {
-    const dist = distByDate.get(d) || 0;
+    const dist = (distByDay.get(d) || 0) * 1000;
     const level = dist === 0 ? 0 : dist < 3000 ? 1 : dist < 6000 ? 2 : dist < 10000 ? 3 : 4;
     heatmap.push({ date: d, distance_m: Math.round(dist), level });
   }
 
   return {
     schema_version: S.SCHEMA_VERSION,
+    granularity,
     range,
     sport,
     streaks: ach.streaks,
     eddington: ach.eddington,
     current_week: currentWeek,
-    weekly_bars: [...byWeek.values()],
+    weekly_bars: bars,
+    cumulative,
     heatmap,
+  };
+}
+
+/**
+ * Top 5 fastest efforts per standard distance (400m -> 42.2k), each linked to its
+ * recorded activity canonical_id + strava_id.
+ */
+async function getTopRecords(device = 'default') {
+  const index = await endurance.buildWorkoutIndex(device);
+  const distances = ['400m', '800m', '1k', '1.5k', '2k', '5k', '10k', '21.1k', '42.2k'];
+  const buckets = Object.fromEntries(distances.map((d) => [d, []]));
+
+  const runs = Object.values(index.workouts).filter((w) => w.sport_family === 'run');
+  for (const w of runs) {
+    const res = await endurance.analyzeRun(w.canonical_id, { device });
+    const efforts = res?.analytics?.best_efforts || [];
+    for (const e of efforts) {
+      if (!buckets[e.label]) continue;
+      const distKm = e.distance_m / 1000;
+      const paceSec = e.elapsed_s / distKm;
+      const speedKmh = distKm / (e.elapsed_s / 3600);
+      buckets[e.label].push({
+        canonical_id: w.canonical_id,
+        strava_id: w.sources?.strava?.id || null,
+        title: w.summary.title || 'Run',
+        date: w.local_date,
+        distance_m: e.distance_m,
+        elapsed_s: e.elapsed_s,
+        pace_sec_per_km: S.round(paceSec, 1),
+        speed_kmh: S.round(speedKmh, 2),
+        avg_hr_bpm: w.summary.avg_hr_bpm ?? null,
+      });
+    }
+  }
+
+  const records = {};
+  for (const d of distances) {
+    const top5 = buckets[d]
+      .sort((a, b) => a.elapsed_s - b.elapsed_s)
+      .slice(0, 5)
+      .map((item, idx) => ({ rank: idx + 1, ...item }));
+    records[d] = top5;
+  }
+
+  return {
+    schema_version: S.SCHEMA_VERSION,
+    science_version: S.SCIENCE_VERSION,
+    distances,
+    records,
   };
 }
 
 module.exports = {
   buildAchievements,
   getOverview,
+  getTopRecords,
 };

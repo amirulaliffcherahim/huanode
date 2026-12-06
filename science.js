@@ -17,7 +17,7 @@
 'use strict';
 
 const SCHEMA_VERSION = 1;
-const SCIENCE_VERSION = 1;
+const SCIENCE_VERSION = 3;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -510,32 +510,85 @@ function computeDecoupling(points, warmupS = 600, minEligibleS = 2700) {
   };
 }
 
-/** Sliding-window best efforts over cumulative distance (m) & elapsed time (s) arrays. */
-function scanBestEfforts(timeS, distM) {
+/**
+ * Sliding-window best efforts over cumulative distance (m) & continuous elapsed
+ * time (s) arrays for 9 standard distances (400m -> 42.2k).
+ *
+ * Guardrails:
+ *   - Uses continuous elapsed_s (never moving time).
+ *   - Rejects candidate windows with any timestamp gap > 10s or > 5% speed outliers.
+ *   - Dynamic max plausible speed scaled to current VDOT (<= 1.4x R-pace).
+ *   - Allows 0.8% GPS shortfall tolerance on `isRaceEffort: true` runs.
+ */
+function scanBestEfforts(timeS, distM, { vdot = 35, isRaceEffort = false } = {}) {
   const targets = [
     ['400m', 400],
+    ['800m', 800],
     ['1k', 1000],
-    ['1 mile', 1609.34],
-    ['3k', 3000],
+    ['1.5k', 1500],
+    ['2k', 2000],
     ['5k', 5000],
     ['10k', 10000],
-    ['15k', 15000],
     ['21.1k', 21097.5],
+    ['42.2k', 42195],
   ];
   const out = [];
-  if (!timeS || !distM || timeS.length < 2) return out;
-  const maxDist = distM[distM.length - 1];
+  if (!timeS || !distM || timeS.length < 3 || timeS.length !== distM.length) return out;
+
+  const n = timeS.length;
+  const maxDist = distM[n - 1];
+  // Max plausible sustained speed scaled to VDOT Repetition pace (110% VO2max)
+  const rSpeedMps = velocityForVo2(clamp(vdot || 35, 25, 75) * 1.10) / 60;
+  const maxPointSpeedMps = Math.max(6.5, rSpeedMps * 1.55);
+
+  // Adaptive gap threshold: 10s for 1Hz streams, or 3x median dt for downsampled streams
+  const dts = [];
+  for (let i = 1; i < Math.min(n, 60); i++) {
+    const dt = timeS[i] - timeS[i - 1];
+    if (dt > 0) dts.push(dt);
+  }
+  dts.sort((a, b) => a - b);
+  const medDt = dts.length ? dts[Math.floor(dts.length / 2)] : 1;
+  const maxGapS = Math.max(10, medDt * 3);
+
+  // Prefix sums for O(1) gap and speed-outlier checks per window
+  const badGapPref = new Int32Array(n);
+  const outlierPref = new Int32Array(n);
+  for (let i = 1; i < n; i++) {
+    const dt = timeS[i] - timeS[i - 1];
+    const dd = Math.max(0, distM[i] - distM[i - 1]);
+    const spd = dt > 0 ? dd / dt : 0;
+    badGapPref[i] = badGapPref[i - 1] + (dt > maxGapS ? 1 : 0);
+    outlierPref[i] = outlierPref[i - 1] + (spd > maxPointSpeedMps ? 1 : 0);
+  }
+
   for (const [label, target] of targets) {
-    if (maxDist < target) continue;
+    const minRequired = isRaceEffort ? target * 0.992 : target;
+    if (maxDist < minRequired) continue;
+
+    // Max plausible average speed for this distance
+    const maxAvgSpeed = target <= 1000 ? rSpeedMps * 1.40 : target <= 2000 ? rSpeedMps * 1.30 : rSpeedMps * 1.20;
+
     let bestT = Infinity;
     let bestStart = 0;
     let j = 0;
-    for (let i = 0; i < distM.length; i++) {
-      while (j < distM.length && distM[j] - distM[i] < target) j++;
-      if (j >= distM.length) break;
+    for (let i = 0; i < n; i++) {
+      while (j < n && distM[j] - distM[i] < minRequired) j++;
+      if (j >= n) break;
       const dt = timeS[j] - timeS[i];
-      if (dt > 0 && dt < bestT) {
-        bestT = dt;
+      if (dt <= 0) continue;
+      // Guard: no >10s GPS gap inside window, and <=5% outlier points
+      const gaps = badGapPref[j] - badGapPref[i];
+      const outliers = outlierPref[j] - outlierPref[i];
+      const ptsInWin = Math.max(1, j - i);
+      if (gaps > 0 || outliers / ptsInWin > 0.05) continue;
+      const effDist = distM[j] - distM[i];
+      const avgSpd = effDist / dt;
+      if (avgSpd > maxAvgSpeed) continue;
+      // Scale exact elapsed_s to nominal target if race shortfall tolerance triggered
+      const normDt = effDist < target ? dt * (target / effDist) : dt;
+      if (normDt < bestT) {
+        bestT = normDt;
         bestStart = timeS[i];
       }
     }
