@@ -498,29 +498,93 @@ const server = http.createServer((req, res) => {
   // ---------- watchfaces (.hwt library + maker) ----------
   if (u.pathname === '/api/watchfaces/create' && req.method === 'POST') {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
+    const device = u.searchParams.get('device') || 'default';
     return store.readBody(req, async (err, body) => {
       if (err) return store.json(res, 400, { error: err.message });
       try {
         const opts = Object.assign({}, body || {});
-        if (opts.readiness == null || opts.avgHr == null) {
-          const [an, pmc] = await Promise.all([
-            Promise.resolve().then(() => analytics.compute(device)).catch(() => null),
-            endurance.getPmcResponse(7, device).catch(() => null),
-          ]);
-          if (opts.readiness == null && an?.readiness?.score != null) {
-            opts.readiness = an.readiness.score;
-            opts.readinessLabel = an.readiness.label;
+        // The server is the only source of truth for baked numbers. Anything the
+        // client sends is ignored so a face can never display invented vitals.
+        const readiness = (() => {
+          try {
+            const an = analytics.handleAnalytics(new URLSearchParams({ device }));
+            return an?.readiness ?? null;
+          } catch (_) {
+            return null;
           }
-          if (opts.avgHr == null && an?.hr?.avg != null) {
-            opts.avgHr = an.hr.avg;
+        })();
+        const hrPick = (() => {
+          // Measured HR only. Prefer the last 24 h; fall back to 7 d and say so,
+          // so a baked number is never silently mislabelled.
+          try {
+            const now = Math.floor(Date.now() / 1000);
+            const all = store
+              .readAll('samples', device)
+              .filter((r) => r.hr > 0);
+            const mean = (rows) =>
+              rows.length
+                ? Math.round(rows.reduce((a, b) => a + b.hr, 0) / rows.length)
+                : null;
+            const day = all.filter((r) => r.ts >= now - 86400);
+            if (day.length) return { value: mean(day), window: '24h' };
+            const week = all.filter((r) => r.ts >= now - 7 * 86400);
+            if (week.length) return { value: mean(week), window: '7d' };
+            return { value: null, window: 'none' };
+          } catch (_) {
+            return { value: null, window: 'none' };
           }
-          if (opts.ctl == null && pmc?.latest_day?.pmc?.run_ctl != null) {
-            opts.ctl = pmc.latest_day.pmc.run_ctl;
-            opts.tsb = pmc.latest_day.pmc.run_tsb;
+        })();
+        const avgHr = hrPick.value;
+
+        const todayKcal = (() => {
+          try {
+            // Day keys come from the phone's local date, so match on recency
+            // rather than comparing against the server's UTC date string.
+            const rows = store
+              .readAll('totals', device)
+              .filter((r) => typeof r.day === 'string' && r.calories > 0)
+              .sort((a, b) => (a.day < b.day ? -1 : 1));
+            if (!rows.length) return null;
+            const last = rows[rows.length - 1];
+            const ageDays = (Date.now() - Date.parse(`${last.day}T00:00:00Z`)) / 86400000;
+            if (!(ageDays >= -1 && ageDays <= 1.5)) return null;
+            return Math.round(last.calories);
+          } catch (_) {
+            return null;
           }
-        }
+        })();
+
+        const pmc = await endurance
+          .getPmcResponse(7, device)
+          .then((p) => p?.latest_day?.pmc ?? null)
+          .catch(() => null);
+
+        opts.readiness = readiness?.score ?? null;
+        opts.readinessLabel = readiness?.label ?? null;
+        opts.avgHr = avgHr;
+        opts.calories = todayKcal;
+        opts.ctl = pmc?.run_ctl ?? null;
+        opts.tsb = pmc?.run_tsb ?? null;
+
         const out = wfMaker.createWatchface(opts);
-        return store.json(res, 200, { fileName: out.fileName, size: out.size });
+        return store.json(res, 200, {
+          fileName: out.fileName,
+          size: out.size,
+          baked: {
+            readiness: opts.readiness,
+            readinessLabel: opts.readinessLabel,
+            avgHr: opts.avgHr,
+            calories: opts.calories,
+            ctl: opts.ctl,
+            tsb: opts.tsb,
+          },
+          sources: {
+            readiness: readiness ? 'health/samples+sleep+spo2' : 'insufficient-telemetry',
+            avgHr: avgHr != null ? `samples:${hrPick.window}` : 'no-measured-hr',
+            calories: todayKcal != null ? 'totals:latest-day' : 'no-recent-totals',
+            ctl: pmc?.run_ctl != null ? 'endurance:pmc' : 'no-rollup',
+          },
+        });
       } catch (e) {
         return store.json(res, 400, { error: e.message });
       }
