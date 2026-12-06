@@ -466,11 +466,25 @@ async function getOverview({
   }
 
   const heatmap = [];
-  const startHeat = addDays(thisMon, -25 * 7);
-  for (let d = startHeat; d <= today; d = addDays(d, 1)) {
+  const startHeat = addDays(thisMon, -25 * 7);  for (let d = startHeat; d <= today; d = addDays(d, 1)) {
     const dist = (distByDay.get(d) || 0) * 1000;
     const level = dist === 0 ? 0 : dist < 3000 ? 1 : dist < 6000 ? 2 : dist < 10000 ? 3 : 4;
     heatmap.push({ date: d, distance_m: Math.round(dist), level });
+  }
+
+  // Altitude summary for this range: actual climb + heat-equivalent climb.
+  const wxMap = endurance.getWeatherMap().weather;
+  let elevGain = 0;
+  let elevLoss = 0;
+  let elevEquiv = 0;
+  const rangeStart = bars.length ? bars[0].start : today;
+  for (const w of workouts) {
+    if (w.local_date < rangeStart) continue;
+    const gain = w.summary.elev_gain_m || 0;
+    const pen = wxMap[w.canonical_id]?.heat_penalty_pct || 0;
+    elevGain += gain;
+    elevLoss += w.summary.elev_loss_m || 0;
+    elevEquiv += gain * (1 + pen / 100);
   }
 
   return {
@@ -482,6 +496,14 @@ async function getOverview({
     eddington: ach.eddington,
     current_week: currentWeek,
     weekly_bars: bars,
+    elevation: {
+      actual_m: Math.round(elevGain),
+      loss_m: Math.round(elevLoss),
+      equivalent_m: Math.round(elevEquiv),
+      distance_m: Math.round(
+        workouts.filter((w) => w.local_date >= rangeStart).reduce((s, w) => s + (w.summary.distance_m || 0), 0)
+      ),
+    },
     cumulative,
     heatmap,
   };

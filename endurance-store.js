@@ -84,6 +84,7 @@ function defaultProfile() {
     sex: 'male',
     birth_year: 2003,
     weight_kg: 57.0,
+    height_cm: null,
     hr: {
       hr_max_bpm: 195,
       hr_max_source: 'default_estimate',
@@ -132,6 +133,9 @@ function patchProfile(patch) {
     ...(patch.sex ? { sex: String(patch.sex) } : {}),
     ...(patch.birth_year != null ? { birth_year: Number(patch.birth_year) } : {}),
     ...(patch.weight_kg != null ? { weight_kg: Number(patch.weight_kg) } : {}),
+    ...(patch.height_cm !== undefined
+      ? { height_cm: patch.height_cm == null ? null : Number(patch.height_cm) }
+      : {}),
     hr: { ...cur.hr, ...(patch.hr || {}) },
     vdot: { ...cur.vdot, ...(patch.vdot || {}) },
     load: { ...cur.load, ...(patch.load || {}) },
@@ -815,6 +819,9 @@ async function buildDailyRollup(device = 'default') {
     let runLoad = 0;
     let otherLoad = 0;
     let maxSingleRunM = 0;
+    let elevGainM = 0;
+    let elevLossM = 0;
+    let heatWeightedPenalty = 0;
     const seiler = { z1_easy: 0, z2_moderate: 0, z3_hard: 0 };
     const effVo2s = [];
 
@@ -842,6 +849,10 @@ async function buildDailyRollup(device = 'default') {
         runMovS += movS;
         runLoad += load;
         if (dist > maxSingleRunM) maxSingleRunM = dist;
+        const wxHeat = wx?.heat_penalty_pct || 0;
+        elevGainM += w.summary.elev_gain_m || 0;
+        elevLossM += w.summary.elev_loss_m || 0;
+        heatWeightedPenalty += wxHeat * Math.max(1, dist);
         if (avgHr != null) {
           if (avgHr < lt1) seiler.z1_easy += movS;
           else if (avgHr < lt2) seiler.z2_moderate += movS;
@@ -873,6 +884,9 @@ async function buildDailyRollup(device = 'default') {
       runLoad: S.round(runLoad, 1),
       otherLoad: S.round(otherLoad, 1),
       maxSingleRunM,
+      elevGainM,
+      elevLossM,
+      heatPenaltyPct: runDistM > 0 ? heatWeightedPenalty / runDistM : 0,
       seiler,
       effVo2s,
     });
@@ -976,6 +990,11 @@ async function buildDailyRollup(device = 'default') {
         run_distance_m: r.runDistM,
         run_moving_s: r.runMovS,
         other_duration_s: r.otherDurS,
+        elev_gain_m: S.round(r.elevGainM, 1),
+        elev_loss_m: S.round(r.elevLossM, 1),
+        elev_equivalent_m: S.round(
+          S.heatEquivalentAscent(r.elevGainM, r.heatPenaltyPct), 1),
+        heat_penalty_pct: S.round(r.heatPenaltyPct, 1),
       },
       load: {
         run_trimp: r.runLoad,
@@ -994,6 +1013,7 @@ async function buildDailyRollup(device = 'default') {
         predictions_s: predictions,
       },
       recovery: {
+        bmi: S.computeBmi(profile.weight_kg, profile.height_cm),
         nocturnal_rhr_bpm: nocRhr,
         rhr_60d_mean: rhrMean60,
         rhr_60d_sd: rhrSd60,

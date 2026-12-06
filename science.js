@@ -815,6 +815,42 @@ function computeReadiness({
   };
 }
 
+/**
+ * Heat-equivalent ascent: the climb that would cost the same in cool conditions.
+ * Heat raises metabolic cost by `heatPenaltyPct`%, so N metres of climbing in the
+ * heat costs as much as N*(1+p) metres does when cool.
+ */
+function heatEquivalentAscent(elevGainM, heatPenaltyPct) {
+  if (elevGainM == null || !Number.isFinite(elevGainM)) return null;
+  const p = Number.isFinite(heatPenaltyPct) ? Math.max(0, heatPenaltyPct) : 0;
+  return Math.round(elevGainM * (1 + p / 100));
+}
+
+/** BMI from weight (kg) and height (cm); null when height is unknown. */
+function computeBmi(weightKg, heightCm) {
+  if (!weightKg || !heightCm || heightCm < 80 || heightCm > 260) return null;
+  const h = heightCm / 100;
+  const bmi = weightKg / (h * h);
+  const value = Math.round(bmi * 10) / 10;
+  const category =
+    value < 18.5 ? 'underweight' : value < 25 ? 'healthy' : value < 30 ? 'overweight' : 'obese';
+  return { value, category, weight_kg: weightKg, height_cm: heightCm };
+}
+
+/** Seasonal / heat context for a run, used by the altitude summary. */
+function altitudeSummary({ elevGainM, elevLossM, distanceM, heatPenaltyPct }) {
+  const gain = Number(elevGainM || 0);
+  const loss = Number(elevLossM || 0);
+  const p = Number.isFinite(heatPenaltyPct) ? Math.max(0, heatPenaltyPct) : 0;
+  return {
+    elev_gain_m: Math.round(gain),
+    elev_loss_m: Math.round(loss),
+    elev_equivalent_m: Math.round(gain * (1 + p / 100)),
+    climb_per_km_m: distanceM > 0 ? Math.round((gain / (distanceM / 1000)) * 10) / 10 : null,
+    heat_penalty_pct: Math.round(p * 10) / 10,
+  };
+}
+
 module.exports = {
   SCHEMA_VERSION,
   SCIENCE_VERSION,
@@ -831,6 +867,9 @@ module.exports = {
   gapSpeed,
   dewPointC,
   heatAdjustment,
+  heatEquivalentAscent,
+  computeBmi,
+  altitudeSummary,
   danielsVo2,
   danielsPctVo2Max,
   vdotFromRace,
