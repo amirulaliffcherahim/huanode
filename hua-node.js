@@ -1,0 +1,435 @@
+#!/usr/bin/env node
+/**
+ * hua-node — minimal companion service for HuaBand.
+ *
+ * Only job right now: serve a fresh RTCM 3.3 ephemeris blob for
+ * GET /api/agnss/rtcm33, which HuaBand uploads to the band over 1F/* + 1C/*.
+ * The verified capture shows the band accepts plain RTCM 3.3 (0xD3 preamble).
+ *
+ * Sources, in order:
+ *   1. NTRIP caster  (NTRIP_URL, free mounts exist at rtk2go.com)
+ *   2. local file    (AGNSS_FILE, e.g. a saved .rtcm/.bin)
+ *   3. HTTP mirror   (AGNSS_HTTP)
+ *
+ * Zero dependencies.  Run:  node hua-node.js
+ */
+'use strict';
+
+const http = require('http');
+const https = require('https');
+const net = require('net');
+const fs = require('fs');
+const zlib = require('zlib');
+const crypto = require('crypto');
+const { URL } = require('url');
+const { rinexToRtcm } = require('./rinex2rtcm.js');
+const store = require('./health-store.js');
+const analytics = require('./analytics.js');
+const queue = require('./sync-queue.js');
+const wfMaker = require('./watchface-maker.js');
+const strava = require('./strava-store.js');
+
+const PORT = Number(process.env.PORT || 8787);
+const NTRIP_URL = process.env.NTRIP_URL || '';       // e.g. http://user:pass@caster:2101/MOUNT
+const NTRIP_SECONDS = Number(process.env.NTRIP_SECONDS || 25);
+const AGNSS_FILE = process.env.AGNSS_FILE || '';     // fallback file
+const AGNSS_HTTP = process.env.AGNSS_HTTP || '';     // fallback mirror
+const CACHE_MS = Number(process.env.CACHE_SECONDS || 900) * 1000; // 15 min
+
+let cache = { at: 0, buf: null, source: 'none' };
+
+// RINEX mode is the default: free, no account, no caster, no credentials.
+const RINEX_MODE = process.env.AGNSS_RINEX !== '0';
+const RINEX_BASE = process.env.RINEX_BASE || 'https://igs.bkg.bund.de/root_ftp/IGS/BRDC';
+const RINEX_MAX_BYTES = Number(process.env.RINEX_MAX_BYTES || 7400); // match official blob size
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+/** Collect RTCM3 frames from a stream until we have >= minBytes. */
+function collectRtcm(stream, minBytes, timeoutMs, done) {
+  const out = [];
+  let total = 0;
+  let timer = setTimeout(() => finish(new Error('timeout')), timeoutMs);
+
+  function finish(err) {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    stream.removeListener('data', onData);
+    done(err, err ? null : Buffer.concat(out));
+  }
+
+  function onData(chunk) {
+    // keep only bytes that look like RTCM3 (0xD3 + 6-bit length) to strip NTRIP headers
+    for (let i = 0; i < chunk.length - 2; i++) {
+      if (chunk[i] !== 0xd3) continue;
+      const len = ((chunk[i + 1] & 0x03) << 8) | chunk[i + 2];
+      if (len < 12 || len > 1029) continue;
+      const end = i + 3 + len + 2; // payload + CRC24
+      if (end > chunk.length) break;
+      out.push(chunk.subarray(i, end));
+      total += end - i;
+      i = end - 1;
+    }
+    if (total >= minBytes) finish(null);
+  }
+
+  stream.on('data', onData);
+  stream.on('error', finish);
+}
+
+/** Pull RTCM from an NTRIP v1 caster (anonymous or user:pass in the URL). */
+function fetchNtrip(ntripUrl, minBytes, cb) {
+  const u = new URL(ntripUrl);
+  const auth = u.username
+    ? 'Basic ' + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')
+    : null;
+  const sock = net.connect(Number(u.port || 2101), u.hostname, () => {
+    const path = u.pathname.replace(/^\//, '') || 'RTCM32';
+    const headers =
+      `GET /${path} HTTP/1.0\r\n` +
+      'User-Agent: NTRIP hua-node/1.0\r\n' +
+      'Ntrip-Version: Ntrip/2.0\r\n' +
+      (auth ? `Authorization: ${auth}\r\n` : '') +
+      '\r\n';
+    sock.write(headers);
+  });
+  sock.setTimeout(NTRIP_SECONDS * 1000, () => sock.destroy(new Error('ntrip socket timeout')));
+  collectRtcm(sock, minBytes, NTRIP_SECONDS * 1000, (err, buf) => {
+    try { sock.destroy(); } catch (_) {}
+    cb(err, buf);
+  });
+}
+
+function fetchHttp(url, minBytes, cb) {
+  const lib = url.startsWith('https:') ? https : http;
+  const req = lib.get(url, (res) => {
+    if (res.statusCode !== 200) {
+      res.resume();
+      return cb(new Error(`HTTP ${res.statusCode}`));
+    }
+    collectRtcm(res, minBytes, 20000, cb);
+  });
+  req.on('error', cb);
+  req.setTimeout(20000, () => req.destroy(new Error('http timeout')));
+}
+
+/** Download today's (or yesterday's) IGS broadcast nav and convert to RTCM. */
+function fetchRinex(minBytes, cb) {
+  const now = new Date();
+  const tryDay = (offset, next) => {
+    const d = new Date(now.getTime() - offset * 86400000);
+    const yyyy = d.getUTCFullYear();
+    const doy = String(Math.floor((d - Date.UTC(yyyy, 0, 1)) / 86400000) + 1).padStart(3, '0');
+    const base = `${RINEX_BASE}/${yyyy}/${doy}/`;
+    https.get(base, (res) => {
+      if (res.statusCode !== 200) { res.resume(); return next(new Error(`dir ${res.statusCode}`)); }
+      let html = '';
+      res.on('data', (c) => (html += c));
+      res.on('end', () => {
+        const m = html.match(/BRDC\w+_R_\d{7}0000_01D_MN\.rnx\.gz/);
+        if (!m) return next(new Error('no RINEX file in listing'));
+        const url = base + m[0];
+        https.get(url, (r2) => {
+          if (r2.statusCode !== 200) { r2.resume(); return next(new Error(`file ${r2.statusCode}`)); }
+          const chunks = [];
+          r2.on('data', (c) => chunks.push(c));
+          r2.on('end', () => {
+            try {
+              const text = zlib.gunzipSync(Buffer.concat(chunks)).toString('utf8');
+              let { buffer, gpsCount } = rinexToRtcm(text);
+              if (!gpsCount) return next(new Error('no GPS records'));
+              if (buffer.length > RINEX_MAX_BYTES) {
+                const keep = Math.floor(RINEX_MAX_BYTES / 66) * 66;
+                buffer = buffer.subarray(0, keep);
+              }
+              log(`rinex: ${url.split('/').pop()} -> ${gpsCount} GPS eph, ${buffer.length} B`);
+              cb(null, buffer);
+            } catch (e) {
+              next(e);
+            }
+          });
+        }).on('error', next);
+      });
+    }).on('error', next);
+  };
+  tryDay(0, (e0) => {
+    log('rinex today failed:', e0.message, '- trying yesterday');
+    tryDay(1, (e1) => {
+      log('rinex yesterday failed:', e1.message);
+      cb(e1);
+    });
+  });
+}
+
+/** Resolve the ephemeris blob, using cache when fresh. */
+function getAgnss(cb) {
+  const now = Date.now();
+  if (cache.buf && now - cache.at < CACHE_MS) {
+    return cb(null, cache.buf, cache.source + ' (cache)');
+  }
+  const minBytes = 6000; // capture uploaded ~7.4 KB
+
+  const done = (err, buf, source) => {
+    if (err || !buf || !buf.length) return cb(err || new Error('empty'));
+    cache = { at: Date.now(), buf, source };
+    log(`agnss refreshed from ${source}: ${buf.length} B sha256=${crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16)}`);
+    cb(null, buf, source);
+  };
+
+  if (RINEX_MODE) {
+    return fetchRinex(minBytes, (err, buf) => {
+      if (!err) return done(null, buf, 'rinex');
+      if (NTRIP_URL) return fetchNtrip(NTRIP_URL, minBytes, (e2, b2) => {
+        if (!e2) return done(null, b2, 'ntrip');
+        fallback(done);
+      });
+      fallback(done);
+    });
+  }
+  if (NTRIP_URL) {
+    return fetchNtrip(NTRIP_URL, minBytes, (err, buf) => {
+      if (!err) return done(null, buf, 'ntrip');
+      log('ntrip failed:', err.message);
+      fallback(done);
+    });
+  }
+  fallback(done);
+}
+
+function fallback(done) {
+  if (AGNSS_HTTP) {
+    return fetchHttp(AGNSS_HTTP, 6000, (err, buf) => {
+      if (!err) return done(null, buf, 'http');
+      log('http mirror failed:', err.message);
+      fromFile(done);
+    });
+  }
+  fromFile(done);
+}
+
+function fromFile(done) {
+  if (!AGNSS_FILE) return done(new Error('no AGNSS source configured'));
+  fs.readFile(AGNSS_FILE, (err, buf) => {
+    if (err) return done(err);
+    done(null, buf, 'file');
+  });
+}
+
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url, `http://localhost:${PORT}`);
+
+
+  // ---------- health store (server-side home for band data) ----------
+  // Protect both reads and writes on /api/health/* when API_TOKEN is set
+  // (safe for public Cloudflare Tunnel exposure).
+  const needsToken =
+    store.API_TOKEN &&
+    req.headers['x-huaband-token'] !== store.API_TOKEN;
+
+  if (u.pathname.startsWith('/api/health/')) {
+    if (needsToken) return store.json(res, 401, { error: 'bad token' });
+
+    if (req.method === 'POST') {
+      return store.readBody(req, (err, body) => {
+        if (err) return store.json(res, 400, { error: err.message });
+        try {
+          switch (u.pathname) {
+            case '/api/health/samples': return store.json(res, 200, store.handleSamples(body));
+            case '/api/health/sleep': return store.json(res, 200, store.handleSleep(body));
+            case '/api/health/totals': return store.json(res, 200, store.handleTotals(body));
+            case '/api/health/workouts': return store.json(res, 200, store.handleWorkouts(body));
+            case '/api/health/sleep_stages': return store.json(res, 200, store.handleSleepStages(body));
+            default: return store.json(res, 404, { error: 'unknown endpoint' });
+          }
+        } catch (e) {
+          return store.json(res, 400, { error: e.message });
+        }
+      });
+    }
+
+    switch (u.pathname) {
+      case '/api/health/samples': return store.json(res, 200, store.handleSamplesGet(u.searchParams));
+      case '/api/health/sleep': return store.json(res, 200, store.handleSleepGet(u.searchParams));
+      case '/api/health/totals': return store.json(res, 200, store.handleTotalsGet(u.searchParams));
+      case '/api/health/workouts': return store.json(res, 200, store.handleWorkoutsGet(u.searchParams));
+      case '/api/health/sleep_stages': return store.json(res, 200, store.handleSleepStagesGet(u.searchParams));
+      case '/api/health/state': return store.json(res, 200, store.handleState(u.searchParams));
+      case '/api/health/summary': return store.json(res, 200, store.handleSummary(u.searchParams));
+      case '/api/health/analytics': return store.json(res, 200, analytics.handleAnalytics(u.searchParams));
+      case '/api/health/export': {
+        const out = store.handleExport(u.searchParams);
+        if (out.error) return store.json(res, 400, out);
+        res.writeHead(200, {
+          'content-type': 'text/csv; charset=utf-8',
+          'content-disposition':
+            'attachment; filename="huaband-' + out.kind + '-' +
+            out.device.replace(/[^A-Za-z0-9]/g, '') + '.csv"',
+          'x-row-count': String(out.count),
+        });
+        return res.end(out.csv);
+      }
+      default: return store.json(res, 404, { error: 'unknown endpoint' });
+    }
+  }
+
+  // ---------- sync command queue + run plans/schedules + events ----------
+  if (u.pathname.startsWith('/api/sync/') ||
+      u.pathname.startsWith('/api/workouts/') ||
+      u.pathname === '/api/events') {
+    if (needsToken) return store.json(res, 401, { error: 'bad token' });
+    if (req.method === 'POST') {
+      return store.readBody(req, (err, body) => {
+        if (err) return store.json(res, 400, { error: err.message });
+        try {
+          switch (u.pathname) {
+            case '/api/sync/queue': return store.json(res, 200, queue.handleQueuePost(body));
+            case '/api/sync/ack': return store.json(res, 200, queue.handleAckPost(body));
+            case '/api/workouts/plans': return store.json(res, 200, queue.handlePlanPost(body));
+            case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulePost(body));
+            case '/api/events': return store.json(res, 200, queue.handleEventPost(body));
+            default: return store.json(res, 404, { error: 'unknown endpoint' });
+          }
+        } catch (e) {
+          return store.json(res, 400, { error: e.message });
+        }
+      });
+    }
+    switch (u.pathname) {
+      case '/api/sync/pending': return store.json(res, 200, queue.handlePendingGet(u.searchParams));
+      case '/api/sync/list': return store.json(res, 200, queue.handleQueueListGet(u.searchParams));
+      case '/api/workouts/plans': return store.json(res, 200, queue.handlePlansGet(u.searchParams));
+      case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulesGet(u.searchParams));
+      case '/api/events': return store.json(res, 200, queue.handleEventsGet(u.searchParams));
+      default: return store.json(res, 404, { error: 'unknown endpoint' });
+    }
+  }
+
+  // ---------- Strava historical sport data (PostgreSQL + JSON fallback) ----------
+  if (u.pathname.startsWith('/api/strava/')) {
+    if (needsToken) return store.json(res, 401, { error: 'bad token' });
+    if (u.pathname === '/api/strava/stats' && req.method === 'GET') {
+      return strava.getStats()
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/strava/activities' && req.method === 'GET') {
+      return strava.getActivities(u.searchParams)
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname.startsWith('/api/strava/activities/') && req.method === 'GET') {
+      const id = decodeURIComponent(u.pathname.slice('/api/strava/activities/'.length));
+      return strava.getActivityDetail(id)
+        .then((out) => out ? store.json(res, 200, out) : store.json(res, 404, { error: 'not found' }))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/strava/sync' && req.method === 'POST') {
+      return strava.triggerSync()
+        .then((out) => store.json(res, out.ok ? 200 : 500, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    return store.json(res, 404, { error: 'unknown strava endpoint' });
+  }
+
+  // ---------- watchfaces (.hwt library + maker) ----------
+  if (u.pathname === '/api/watchfaces/create' && req.method === 'POST') {
+    if (needsToken) return store.json(res, 401, { error: 'bad token' });
+    return store.readBody(req, (err, body) => {
+      if (err) return store.json(res, 400, { error: err.message });
+      try {
+        const out = wfMaker.createWatchface(body || {});
+        return store.json(res, 200, { fileName: out.fileName, size: out.size });
+      } catch (e) {
+        return store.json(res, 400, { error: e.message });
+      }
+    });
+  }
+  if (u.pathname === '/api/watchfaces' && req.method === 'GET') {
+    return store.json(res, 200, { watchfaces: wfMaker.listWatchfaces() });
+  }
+  if (u.pathname.startsWith('/api/watchfaces/') && req.method === 'GET') {
+    const name = decodeURIComponent(u.pathname.slice('/api/watchfaces/'.length));
+    const buf = wfMaker.readWatchface(name);
+    if (!buf) return store.json(res, 404, { error: 'not found' });
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': buf.length,
+    });
+    return res.end(buf);
+  }
+
+  if (u.pathname === '/api/health') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({
+      ok: true,
+      port: PORT,
+      encrypted_at_rest: store.encrypted,
+      cached: !!cache.buf,
+      cachedBytes: cache.buf ? cache.buf.length : 0,
+      ageSeconds: cache.buf ? Math.round((Date.now() - cache.at) / 1000) : null,
+      source: cache.source,
+      configured: { ntrip: !!NTRIP_URL, http: !!AGNSS_HTTP, file: !!AGNSS_FILE },
+    }, null, 2));
+  }
+
+  if (u.pathname === '/api/pgnss/list' && req.method === 'GET') {
+    const dir = require('path').join(__dirname, 'pgnss');
+    const order = [
+      'HW_PGNSS_GLONASS',
+      'HW_PGNSS_GPS',
+      'HW_PGNSS_BDS',
+      'HW_PGNSS_GALILEO',
+      'HW_PGNSS_QZS',
+      'HW_PGNSS_EXTRA',
+    ];
+    const files = order.filter((n) => fs.existsSync(require('path').join(dir, `${n}.bin`)));
+    return store.json(res, 200, { files });
+  }
+
+  if (u.pathname.startsWith('/api/pgnss/') && req.method === 'GET') {
+    const name = decodeURIComponent(u.pathname.slice('/api/pgnss/'.length)).replace(/[^A-Za-z0-9_]/g, '');
+    const fp = require('path').join(__dirname, 'pgnss', `${name}.bin`);
+    if (!fs.existsSync(fp)) return store.json(res, 404, { error: 'pgnss file not found' });
+    const buf = fs.readFileSync(fp);
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': buf.length,
+    });
+    return res.end(buf);
+  }
+
+  if (u.pathname === '/api/agnss/rtcm33') {
+    return getAgnss((err, buf, source) => {
+      if (err || !buf) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: String(err && err.message || 'unavailable') }));
+      }
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': buf.length,
+        'x-agnss-source': source,
+        'x-agnss-sha256': crypto.createHash('sha256').update(buf).digest('hex').toUpperCase(),
+      });
+      res.end(buf);
+    });
+  }
+
+  res.writeHead(404, { 'content-type': 'text/plain' });
+  res.end('hua-node: try /api/health or /api/agnss/rtcm33\n');
+});
+
+try {
+  const rs = store.resealAll();
+  if (rs.lines) log(`resealed ${rs.lines} plaintext line(s) in ${rs.files} file(s)`);
+} catch (e) {
+  log('reseal skipped:', e.message);
+}
+
+server.listen(PORT, () => {
+  log(`hua-node listening on :${PORT}`);
+  log(`  AGNSS_RINEX=${RINEX_MODE} (base ${RINEX_BASE}, max ${RINEX_MAX_BYTES} B)`);
+  log(`  NTRIP_URL=${NTRIP_URL || '(unset)'}`);
+  log(`  AGNSS_HTTP=${AGNSS_HTTP || '(unset)'}`);
+  log(`  AGNSS_FILE=${AGNSS_FILE || '(unset)'}`);
+  log(`  HuaBand -> http://<this-host>:${PORT}/api/agnss/rtcm33`);
+});

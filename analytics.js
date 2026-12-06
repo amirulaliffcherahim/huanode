@@ -1,0 +1,361 @@
+/**
+ * hua-node analytics engine (WP-10).
+ *
+ * Computes 7d vs 28d baselines, Readiness score with transparent components,
+ * sleep efficiency, training load, and plain-language contextual callouts.
+ * Zero external dependencies.
+ */
+'use strict';
+
+const store = require('./health-store');
+
+function avg(arr) {
+  if (!arr.length) return null;
+  return Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 10) / 10;
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function handleAnalytics(q) {
+  const device = q.get('device') || 'default';
+  const days = clamp(Number(q.get('days') || 30), 7, 90);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cutoff28 = nowSec - 28 * 86400;
+  const cutoff7 = nowSec - 7 * 86400;
+  const cutoffRange = nowSec - days * 86400;
+
+  const samples = store
+    .dedupeBy(
+      store.readAll('samples', device).filter((r) => r.ts >= cutoffRange),
+      (r) => r.ts
+    )
+    .sort((a, b) => a.ts - b.ts);
+
+  const totals = store.dedupeBy(store.readAll('totals', device), (r) => r.day);
+  const stages = store
+    .dedupeBy(
+      store.readAll('sleep_stages', device).filter((r) => r.ts >= cutoff7),
+      (r) => r.ts
+    )
+    .sort((a, b) => a.ts - b.ts);
+  const workouts = store
+    .dedupeBy(
+      store.readAll('workouts', device).filter((r) => r.startTime >= cutoff28),
+      (r) => r.number || r.startTime
+    )
+    .sort((a, b) => a.startTime - b.startTime);
+
+  // Per-day rollup
+  const byDay = new Map();
+  for (const s of samples) {
+    const day = new Date(s.ts * 1000).toISOString().slice(0, 10);
+    let d = byDay.get(day);
+    if (!d) {
+      d = {
+        day,
+        steps: 0,
+        calories: 0,
+        distance: 0,
+        hrs: [],
+        rhrs: [],
+        spo2s: [],
+      };
+      byDay.set(day, d);
+    }
+    d.steps += s.steps || 0;
+    d.calories += s.calories || 0;
+    d.distance += s.distance || 0;
+    if (s.hr > 0) d.hrs.push(s.hr);
+    if (s.rhr > 0) d.rhrs.push(s.rhr);
+    if (s.spo2 > 0) d.spo2s.push(s.spo2);
+  }
+  // Merge daily totals when higher than sample sum
+  for (const t of totals) {
+    const d = byDay.get(t.day);
+    if (d && t.steps > d.steps) {
+      d.steps = t.steps;
+      d.calories = Math.max(d.calories, t.calories || 0);
+      d.distance = Math.max(d.distance, t.distance || 0);
+    } else if (!d && t.day) {
+      byDay.set(t.day, {
+        day: t.day,
+        steps: t.steps || 0,
+        calories: t.calories || 0,
+        distance: t.distance || 0,
+        hrs: [],
+        rhrs: [],
+        spo2s: [],
+      });
+    }
+  }
+
+  const daily = [...byDay.values()]
+    .map((d) => ({
+      day: d.day,
+      steps: d.steps,
+      calories: d.calories,
+      distance: d.distance,
+      hrAvg: d.hrs.length ? Math.round(avg(d.hrs)) : null,
+      hrMin: d.hrs.length ? Math.min(...d.hrs) : null,
+      hrMax: d.hrs.length ? Math.max(...d.hrs) : null,
+      rhr: d.rhrs.length ? Math.round(avg(d.rhrs)) : null,
+      spo2Avg: d.spo2s.length ? Math.round(avg(d.spo2s)) : null,
+      spo2Min: d.spo2s.length ? Math.min(...d.spo2s) : null,
+    }))
+    .sort((a, b) => (a.day < b.day ? -1 : 1));
+
+  // Baselines: 7d vs 28d
+  const s7 = samples.filter((s) => s.ts >= cutoff7);
+  const s28 = samples.filter((s) => s.ts >= cutoff28);
+
+  const rhr7 = avg(s7.filter((s) => s.rhr > 0).map((s) => s.rhr));
+  const rhr28 = avg(s28.filter((s) => s.rhr > 0).map((s) => s.rhr));
+  const spo2Vals7 = s7.filter((s) => s.spo2 > 0).map((s) => s.spo2);
+  const spo2Avg7 = avg(spo2Vals7);
+  const spo2Min7 = spo2Vals7.length ? Math.min(...spo2Vals7) : null;
+  const hrVals7 = s7.filter((s) => s.hr > 0).map((s) => s.hr);
+
+  const dayCut7 = new Date(cutoff7 * 1000).toISOString().slice(0, 10);
+  const d7 = daily.filter((d) => d.day >= dayCut7);
+  const avgSteps7d = d7.length ? Math.round(avg(d7.map((d) => d.steps)) || 0) : 0;
+  const avgSteps28d = daily.length ? Math.round(avg(daily.map((d) => d.steps)) || 0) : 0;
+
+  // Sleep summary (last 7d)
+  const sleepCounts = { deep: 0, light: 0, rem: 0, awake: 0 };
+  for (const st of stages) {
+    if (st.name === 'deep') sleepCounts.deep++;
+    else if (st.name === 'light') sleepCounts.light++;
+    else if (st.name === 'rem') sleepCounts.rem++;
+    else if (st.name === 'awake') sleepCounts.awake++;
+  }
+  const totalSleepMin = sleepCounts.deep + sleepCounts.light + sleepCounts.rem;
+  const totalInBedMin = totalSleepMin + sleepCounts.awake;
+  const sleepEfficiency = totalInBedMin > 0 ? Math.round((totalSleepMin / totalInBedMin) * 100) : null;
+
+  // Workouts 7d vs 28d
+  const w7 = workouts.filter((w) => w.startTime >= cutoff7);
+  const load7 = w7.reduce((sum, w) => sum + (w.workoutLoad || Math.round((w.duration || 0) / 60)), 0);
+  const load28WeeklyAvg = workouts.length
+    ? Math.round(workouts.reduce((sum, w) => sum + (w.workoutLoad || Math.round((w.duration || 0) / 60)), 0) / 4)
+    : 0;
+  const acwr = load28WeeklyAvg > 0 ? Math.round((load7 / load28WeeklyAvg) * 100) / 100 : null;
+  const tsb = Math.round((load28WeeklyAvg - load7) * 10) / 10;
+  const formLabel = tsb > 10 ? 'Fresh' : tsb >= -10 ? 'Optimal' : 'Fatigued';
+
+  // ---------- Physiological Math: Karvonen HR Zones + Uth VO2 Max ----------
+  const allHrs = samples.filter((s) => s.hr > 35 && s.hr < 230).map((s) => s.hr);
+  const obsHrMax = allHrs.length ? Math.max(...allHrs) : 0;
+  const workoutHrMax = workouts.reduce((m, w) => Math.max(m, w.maxHeartRate || 0), 0);
+  const hrMax = Math.max(185, obsHrMax, workoutHrMax);
+  const rhrEff = Math.round(rhr7 || (allHrs.length ? Math.min(...allHrs) : 60));
+  const hrr = Math.max(40, hrMax - rhrEff);
+  const karvonenZones = [
+    Math.round(rhrEff + 0.5 * hrr),
+    Math.round(rhrEff + 0.6 * hrr),
+    Math.round(rhrEff + 0.7 * hrr),
+    Math.round(rhrEff + 0.8 * hrr),
+    Math.round(rhrEff + 0.9 * hrr),
+    hrMax,
+  ];
+  const zoneMinutes = { z1: 0, z2: 0, z3: 0, z4: 0, z5: 0 };
+  for (const h of allHrs) {
+    if (h < karvonenZones[1]) zoneMinutes.z1++;
+    else if (h < karvonenZones[2]) zoneMinutes.z2++;
+    else if (h < karvonenZones[3]) zoneMinutes.z3++;
+    else if (h < karvonenZones[4]) zoneMinutes.z4++;
+    else zoneMinutes.z5++;
+  }
+  const vo2Max = Math.round(15.3 * (hrMax / Math.max(38, rhrEff)) * 10) / 10;
+
+  // ---------- Prediction Engine (Riegel Race Predictor) ----------
+  let baseDistM = 5000;
+  let baseSec = Math.round(5000 / Math.max(1.8, (vo2Max - 4.6) / 12.2));
+  for (const w of workouts) {
+    if ((w.distance || 0) >= 500 && (w.duration || 0) > 60 && (w.type === 1 || w.type === 4 || w.type === 13)) {
+      const spd = w.distance / w.duration;
+      if (spd > baseDistM / baseSec) {
+        baseDistM = w.distance;
+        baseSec = w.duration;
+      }
+    }
+  }
+  const predictSec = (targetM) => Math.round(baseSec * Math.pow(targetM / baseDistM, 1.06));
+  const fmtTime = (sec) => {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return h > 0
+      ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+      : `${m}:${String(s).padStart(2, '0')}`;
+  };
+  const pred5k = predictSec(5000);
+  const pred10k = predictSec(10000);
+  const predHalf = predictSec(21097);
+
+  // ---------- Upcoming Events ----------
+  const eventsRaw = store.dedupeBy(store.readAll('events', device), (e) => e.id);
+  const nowDayMs = new Date().setHours(0, 0, 0, 0);
+  const events = eventsRaw
+    .filter((e) => !e.deleted)
+    .map((e) => {
+      const targetMs = Date.parse(e.date || '') || nowDayMs;
+      const daysLeft = Math.ceil((targetMs - nowDayMs) / 86400000);
+      const distM = Math.max(1000, Math.round((e.distanceKm || 5) * 1000));
+      const estSec = predictSec(distM);
+      return {
+        id: e.id,
+        name: e.name,
+        date: e.date,
+        distanceKm: e.distanceKm || 5,
+        targetMin: e.targetMin || null,
+        daysLeft,
+        predictedTime: fmtTime(estSec),
+        predictedMin: Math.round(estSec / 60),
+      };
+    })
+    .sort((a, b) => a.daysLeft - b.daysLeft);
+
+  // Readiness Score (0-100) with transparent components
+  let score = 75;
+  const components = [];
+
+  if (rhr7 != null && rhr28 != null) {
+    const delta = Math.round((rhr7 - rhr28) * 10) / 10;
+    const adj = clamp(Math.round(-delta * 2.5), -15, 10);
+    score += adj;
+    components.push({
+      name: 'Resting HR',
+      impact: adj,
+      detail: `${rhr7} bpm (${delta >= 0 ? '+' : ''}${delta} vs 28d avg ${rhr28})`,
+    });
+  } else if (rhr7 != null) {
+    components.push({ name: 'Resting HR', impact: 0, detail: `${rhr7} bpm (building 28d baseline)` });
+  }
+
+  if (totalSleepMin > 0) {
+    const adj = totalSleepMin >= 420 ? 10 : totalSleepMin >= 360 ? 0 : -12;
+    score += adj;
+    components.push({
+      name: 'Sleep',
+      impact: adj,
+      detail: `${Math.floor(totalSleepMin / 60)}h ${totalSleepMin % 60}m (${sleepEfficiency ?? '-'}% eff)`,
+    });
+  }
+
+  if (spo2Min7 != null) {
+    const adj = spo2Min7 < 90 ? -15 : spo2Min7 < 94 ? -5 : 5;
+    score += adj;
+    components.push({
+      name: 'SpO2',
+      impact: adj,
+      detail: `avg ${spo2Avg7}% (min ${spo2Min7}%)`,
+    });
+  }
+
+  if (acwr != null) {
+    const adj = acwr > 1.5 ? -10 : acwr >= 0.8 && acwr <= 1.3 ? 5 : 0;
+    score += adj;
+    components.push({
+      name: 'Training Load',
+      impact: adj,
+      detail: `ACWR ${acwr} (7d load ${load7})`,
+    });
+  }
+
+  score = clamp(Math.round(score), 10, 100);
+  const label = score >= 80 ? 'Optimal' : score >= 60 ? 'Ready' : score >= 40 ? 'Moderate' : 'Recover';
+
+  // Plain-language callouts
+  const insights = [];
+  if (rhr7 != null && rhr28 != null && rhr7 - rhr28 >= 4) {
+    insights.push({
+      level: 'warn',
+      title: 'Elevated Resting HR',
+      detail: `7d RHR is ${rhr7} bpm (+${Math.round(rhr7 - rhr28)} above 28d baseline ${rhr28}). Consider lighter recovery today.`,
+    });
+  }
+  if (spo2Min7 != null && spo2Min7 < 92) {
+    insights.push({
+      level: 'warn',
+      title: 'Low SpO2 Reading',
+      detail: `SpO2 dipped to ${spo2Min7}% in the last 7 days (avg ${spo2Avg7}%).`,
+    });
+  } else if (spo2Avg7 != null) {
+    insights.push({
+      level: 'good',
+      title: 'Healthy Blood Oxygen',
+      detail: `7d SpO2 averages ${spo2Avg7}% (min ${spo2Min7}%).`,
+    });
+  }
+  if (avgSteps7d > 0) {
+    const diff = avgSteps7d - avgSteps28d;
+    insights.push({
+      level: diff >= 0 ? 'good' : 'info',
+      title: `Daily Activity: ${avgSteps7d.toLocaleString()} steps/day`,
+      detail: avgSteps28d > 0
+          ? `${diff >= 0 ? '+' : ''}${diff} steps/day vs ${days}d average (${avgSteps28d.toLocaleString()}).`
+          : `Tracked across ${d7.length} active day(s).`,
+    });
+  }
+  if (totalSleepMin === 0) {
+    insights.push({
+      level: 'info',
+      title: 'Sleep Data Pending',
+      detail: 'Wear Band 11 Pro overnight with TruSleep enabled to unlock sleep debt & stage analysis.',
+    });
+  }
+  if (acwr != null && acwr > 1.5) {
+    insights.push({
+      level: 'warn',
+      title: 'High Training Spike',
+      detail: `Acute-to-chronic workload ratio is ${acwr} (>1.5). Mix in an easy recovery day.`,
+    });
+  }
+
+  return {
+    device,
+    days,
+    readiness: { score, label, components },
+    baselines: {
+      avgSteps7d,
+      avgSteps28d,
+      rhr7d: rhr7,
+      rhr28d: rhr28,
+      hrAvg7d: hrVals7.length ? Math.round(avg(hrVals7)) : null,
+      hrMin7d: hrVals7.length ? Math.min(...hrVals7) : null,
+      hrMax7d: hrVals7.length ? Math.max(...hrVals7) : null,
+      spo2Avg7d: spo2Avg7,
+      spo2Min7d: spo2Min7,
+      sleepMinutes7d: totalSleepMin,
+      sleepEfficiency,
+      workoutCount7d: w7.length,
+      workoutDist7d: w7.reduce((a, w) => a + (w.distance || 0), 0),
+      acwr,
+    },
+    sleepBreakdown: sleepCounts,
+    physiology: {
+      vo2Max,
+      hrMax,
+      rhr: rhrEff,
+      karvonenZones,
+      zoneMinutes,
+      atl7d: load7,
+      ctl28d: load28WeeklyAvg,
+      tsb,
+      formLabel,
+    },
+    predictions: {
+      pace5kSec: pred5k,
+      t5k: fmtTime(pred5k),
+      t10k: fmtTime(pred10k),
+      tHalf: fmtTime(predHalf),
+    },
+    events,
+    daily,
+    insights,
+  };
+}
+
+module.exports = { handleAnalytics };
