@@ -398,6 +398,20 @@ const server = http.createServer((req, res) => {
         })
         .catch((e) => store.json(res, 500, { error: e.message }));
     }
+    if (u.pathname.startsWith('/api/workouts/fit/') && req.method === 'GET') {
+      const cid = decodeURIComponent(u.pathname.slice('/api/workouts/fit/'.length));
+      return stravaPusher.buildWorkoutFit(cid, device)
+        .then((buf) => {
+          const safe = cid.replace(/[^A-Za-z0-9._-]/g, '_');
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': buf.length,
+            'content-disposition': `attachment; filename="huaband-${safe}.fit"`,
+          });
+          res.end(buf);
+        })
+        .catch((e) => store.json(res, 404, { error: e.message }));
+    }
     if (u.pathname === '/api/workouts/annotate' && req.method === 'POST') {
       return store.readBody(req, (err, body) => {
         if (err) return store.json(res, 400, { error: err.message });
@@ -484,10 +498,28 @@ const server = http.createServer((req, res) => {
   // ---------- watchfaces (.hwt library + maker) ----------
   if (u.pathname === '/api/watchfaces/create' && req.method === 'POST') {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
-    return store.readBody(req, (err, body) => {
+    return store.readBody(req, async (err, body) => {
       if (err) return store.json(res, 400, { error: err.message });
       try {
-        const out = wfMaker.createWatchface(body || {});
+        const opts = Object.assign({}, body || {});
+        if (opts.readiness == null || opts.avgHr == null) {
+          const [an, pmc] = await Promise.all([
+            Promise.resolve().then(() => analytics.compute(device)).catch(() => null),
+            endurance.getPmcResponse(7, device).catch(() => null),
+          ]);
+          if (opts.readiness == null && an?.readiness?.score != null) {
+            opts.readiness = an.readiness.score;
+            opts.readinessLabel = an.readiness.label;
+          }
+          if (opts.avgHr == null && an?.hr?.avg != null) {
+            opts.avgHr = an.hr.avg;
+          }
+          if (opts.ctl == null && pmc?.latest_day?.pmc?.run_ctl != null) {
+            opts.ctl = pmc.latest_day.pmc.run_ctl;
+            opts.tsb = pmc.latest_day.pmc.run_tsb;
+          }
+        }
+        const out = wfMaker.createWatchface(opts);
         return store.json(res, 200, { fileName: out.fileName, size: out.size });
       } catch (e) {
         return store.json(res, 400, { error: e.message });

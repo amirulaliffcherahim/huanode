@@ -99,11 +99,75 @@ function buildZip(entries) {
   return Buffer.concat([...locals, centralBuf, eocd]);
 }
 
-function makeSolidBmp(width, height, hexColor) {
-  const clean = String(hexColor || '#101820').replace('#', '');
-  const r = parseInt(clean.slice(0, 2) || '10', 16) || 16;
-  const g = parseInt(clean.slice(2, 4) || '18', 16) || 24;
-  const b = parseInt(clean.slice(4, 6) || '20', 16) || 32;
+const FONT_5X7 = {
+  '0': [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+  '1': [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+  '2': [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+  '3': [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+  '4': [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+  '5': [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+  '6': [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+  '7': [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+  '8': [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+  '9': [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+  'A': [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+  'B': [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+  'C': [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+  'D': [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+  'E': [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+  'F': [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+  'G': [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+  'H': [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+  'I': [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+  'K': [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+  'L': [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+  'M': [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+  'N': [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+  'O': [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+  'P': [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+  'R': [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+  'S': [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+  'T': [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+  'U': [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+  'V': [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+  'W': [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+  'Y': [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+  ':': [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+  '-': [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+  '/': [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+  '.': [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
+  '%': [0x19, 0x1A, 0x02, 0x04, 0x08, 0x13, 0x13],
+  ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+};
+
+function parseHexRgb(hexColor, fallback = [11, 16, 22]) {
+  const clean = String(hexColor || '').replace('#', '');
+  if (clean.length < 6) return fallback;
+  return [
+    parseInt(clean.slice(0, 2), 16) || 0,
+    parseInt(clean.slice(2, 4), 16) || 0,
+    parseInt(clean.slice(4, 6), 16) || 0,
+  ];
+}
+
+function makeCoastalPulseBmp({
+  width,
+  height,
+  bgColor = '#0B1016',
+  accentColor = '#3EC9A7',
+  textColor = '#F1F5F9',
+  readiness = null,
+  readinessLabel = null,
+  avgHr = null,
+  ctl = null,
+  tsb = null,
+}) {
+  const [bgR, bgG, bgB] = parseHexRgb(bgColor, [11, 16, 22]);
+  const [cardR, cardG, cardB] = [20, 28, 36]; // #141C24
+  const [accR, accG, accB] = parseHexRgb(accentColor, [62, 201, 167]);
+  const [coralR, coralG, coralB] = [255, 122, 89]; // #FF7A59
+  const [skyR, skyG, skyB] = [91, 164, 245]; // #5BA4F5
+  const [inkR, inkG, inkB] = parseHexRgb(textColor, [241, 245, 249]);
 
   const rowStride = Math.ceil((width * 3) / 4) * 4;
   const pixelSize = rowStride * height;
@@ -119,29 +183,78 @@ function makeSolidBmp(width, height, hexColor) {
   buf.writeUInt16LE(24, 28);
   buf.writeUInt32LE(pixelSize, 34);
 
-  for (let y = 0; y < height; y++) {
-    const rowOff = 54 + y * rowStride;
-    for (let x = 0; x < width; x++) {
-      const p = rowOff + x * 3;
-      buf[p] = b;
-      buf[p + 1] = g;
-      buf[p + 2] = r;
+  function setPx(x, yTopDown, r, g, b) {
+    if (x < 0 || x >= width || yTopDown < 0 || yTopDown >= height) return;
+    const yBmp = height - 1 - yTopDown;
+    const p = 54 + yBmp * rowStride + x * 3;
+    buf[p] = b;
+    buf[p + 1] = g;
+    buf[p + 2] = r;
+  }
+
+  function fillRect(x0, y0, w, h, r, g, b) {
+    for (let y = y0; y < y0 + h; y++) {
+      for (let x = x0; x < x0 + w; x++) setPx(x, y, r, g, b);
     }
   }
+
+  function drawText(str, x0, y0, scale, r, g, b) {
+    const s = String(str || '').toUpperCase();
+    let cx = x0;
+    for (const ch of s) {
+      const glyph = FONT_5X7[ch] || FONT_5X7[' '];
+      for (let row = 0; row < 7; row++) {
+        const bits = glyph[row];
+        for (let col = 0; col < 5; col++) {
+          if (bits & (1 << (4 - col))) {
+            fillRect(cx + col * scale, y0 + row * scale, scale, scale, r, g, b);
+          }
+        }
+      }
+      cx += 6 * scale;
+    }
+  }
+
+  // Base Obsidian canvas
+  fillRect(0, 0, width, height, bgR, bgG, bgB);
+  // Top Readiness card + Seafoam Teal accent bar
+  fillRect(10, 12, width - 20, 28, cardR, cardG, cardB);
+  fillRect(10, 12, width - 20, 3, accR, accG, accB);
+  const readyText = readiness != null
+    ? `READY ${Math.round(readiness)} ${String(readinessLabel || '').slice(0, 7)}`
+    : 'READY -- SYNC';
+  drawText(readyText, 18, 21, 1, accR, accG, accB);
+
+  // Lower compact stats card under time
+  fillRect(10, 214, width - 20, 44, cardR, cardG, cardB);
+  const hrText = avgHr != null ? `AVG HR ${Math.round(avgHr)}` : 'AVG HR --';
+  drawText(hrText, 18, 222, 1, coralR, coralG, coralB);
+  const loadText = ctl != null
+    ? `CTL ${Math.round(ctl)} TSB ${tsb != null ? Math.round(tsb) : 0}`
+    : 'COASTAL PULSE';
+  drawText(loadText, 18, 238, 1, skyR, skyG, skyB);
+
+  // Subtle bottom divider
+  fillRect(18, 354, width - 36, 2, inkR >> 2, inkG >> 2, inkB >> 2);
   return buf;
 }
 
 function createWatchface({
-  name = 'HuaBand_Custom',
-  bgColor = '#101820',
-  accentColor = '#00BFA6',
-  textColor = '#FFFFFF',
+  name = '2184079901_2.9.0',
+  bgColor = '#0B1016',
+  accentColor = '#3EC9A7',
+  textColor = '#F1F5F9',
   width = 194,
   height = 368,
+  readiness = null,
+  readinessLabel = null,
+  avgHr = null,
+  ctl = null,
+  tsb = null,
 } = {}) {
   ensureDir();
-  const safe = String(name).replace(/[^A-Za-z0-9_-]/g, '_') || 'HuaBand_Custom';
-  const fileName = `${safe}.hwt`;
+  const safe = String(name).replace(/[^A-Za-z0-9_.-]/g, '_') || '2184079901_2.9.0';
+  const fileName = safe.endsWith('.hwt') ? safe : `${safe}.hwt`;
 
   const descXml = `<?xml version="1.0" encoding="utf-8"?>
 <HwTheme>
@@ -160,16 +273,27 @@ function createWatchface({
   const configXml = `<?xml version="1.0" encoding="utf-8"?>
 <watchface width="${width}" height="${height}" version="2.9.0" bgColor="${bgColor}">
   <widget type="image" x="0" y="0" w="${width}" h="${height}" src="res/bg.bmp" />
-  <widget type="time_hour" x="24" y="88" fontSize="56" color="${textColor}" />
-  <widget type="time_minute" x="24" y="152" fontSize="56" color="${accentColor}" />
-  <widget type="date" x="24" y="54" fontSize="18" color="${textColor}" />
-  <widget type="steps" x="24" y="250" fontSize="20" color="${textColor}" />
-  <widget type="heart_rate" x="24" y="286" fontSize="20" color="${accentColor}" />
-  <widget type="battery" x="24" y="322" fontSize="16" color="${textColor}" />
+  <widget type="date" x="20" y="48" fontSize="16" color="#9FB0C2" />
+  <widget type="time_hour" x="20" y="76" fontSize="58" color="${textColor}" />
+  <widget type="time_minute" x="20" y="140" fontSize="58" color="${accentColor}" />
+  <widget type="steps" x="20" y="268" fontSize="18" color="${textColor}" />
+  <widget type="heart_rate" x="20" y="296" fontSize="18" color="#FF7A59" />
+  <widget type="battery" x="20" y="326" fontSize="15" color="#9FB0C2" />
 </watchface>
 `;
 
-  const bmp = makeSolidBmp(width, height, bgColor);
+  const bmp = makeCoastalPulseBmp({
+    width,
+    height,
+    bgColor,
+    accentColor,
+    textColor,
+    readiness,
+    readinessLabel,
+    avgHr,
+    ctl,
+    tsb,
+  });
   const innerZip = buildZip([
     { name: 'watch_face_config.xml', data: configXml },
     { name: 'res/bg.bmp', data: bmp },

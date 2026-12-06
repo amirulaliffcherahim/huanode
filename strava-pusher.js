@@ -235,33 +235,23 @@ async function getStatus() {
   };
 }
 
-async function pushWorkout(canonicalId, device = 'default') {
+async function buildWorkoutFitPayload(canonicalId, device = 'default') {
   const index = await endurance.buildWorkoutIndex(device);
   const entry = index.workouts[canonicalId];
   if (!entry) throw new Error(`Workout not found: ${canonicalId}`);
 
-  const pushState = readPushState().pushes[canonicalId];
-  if (entry.sources?.strava?.id && pushState?.status === 'synced') {
-    return { ok: true, status: 'already_synced', strava_activity_id: entry.sources.strava.id };
-  }
-
-  const token = await getValidAccessToken();
-  const ann = endurance.getAnnotations().annotations[canonicalId] || {};
   const wx = endurance.getWeatherMap().weather[canonicalId] || null;
-  const shoesRes = await endurance.getShoesWithMileage(device);
-  const shoe = shoesRes.shoes.find((s) => s.shoe_id === ann.shoe_id || (ann.shoe_id == null && s.is_default_for_run));
-
-  // Build FIT records from Band workout track when available
   let records = [];
   if (entry.sources?.band?.number != null) {
-    const bandWs = healthStore.readAll('workouts', device);
-    const match = bandWs.find((b) => b.number === entry.sources.band.number || `band_${b.startTime}` === entry.sources.band.id);
+    const match = healthStore.readWorkoutByNumber
+      ? healthStore.readWorkoutByNumber(entry.sources.band.number, device)
+      : healthStore.readAll('workouts', device).find((b) => b.number === entry.sources.band.number || `band_${b.startTime}` === entry.sources.band.id);
     if (match && Array.isArray(match.track)) {
       let cumDist = 0;
+      const S = require('./science');
       for (let i = 0; i < match.track.length; i++) {
         const pt = match.track[i];
         if (i > 0 && pt.lat != null && match.track[i - 1].lat != null) {
-          const S = require('./science');
           cumDist += S.haversineM(match.track[i - 1].lat, match.track[i - 1].lon, pt.lat, pt.lon);
         }
         records.push({
@@ -276,21 +266,69 @@ async function pushWorkout(canonicalId, device = 'default') {
         });
       }
     }
+  } else if (entry.sources?.strava?.id) {
+    const det = await require('./strava-store').getActivityDetail(entry.sources.strava.id).catch(() => null);
+    const streams = det?.streams || {};
+    const timeArr = streams.time?.data || [];
+    const latlngArr = streams.latlng?.data || [];
+    const altArr = streams.altitude?.data || [];
+    const distArr = streams.distance?.data || [];
+    const hrArr = streams.heartrate?.data || [];
+    const cadArr = streams.cadence?.data || [];
+    const startUnixS = Math.floor(Date.parse(entry.start_utc) / 1000);
+    for (let i = 0; i < timeArr.length; i++) {
+      const ll = latlngArr[i];
+      records.push({
+        unixS: startUnixS + Number(timeArr[i] || 0),
+        lat: Array.isArray(ll) ? ll[0] : null,
+        lon: Array.isArray(ll) ? ll[1] : null,
+        altM: altArr[i] ?? null,
+        distM: distArr[i] ?? null,
+        speedMps: null,
+        hr: hrArr[i] ?? entry.summary.avg_hr_bpm ?? null,
+        cadenceSpm: cadArr[i] != null ? Number(cadArr[i]) * 2 : (entry.summary.avg_cadence_spm ?? null),
+      });
+    }
   }
 
   const startUnixS = Math.floor(Date.parse(entry.start_utc) / 1000);
-  const fitGz = fitEncoder.encodeWorkoutFitGz({
-    startUnixS,
-    elapsedS: entry.summary.elapsed_s || entry.summary.moving_s || 60,
-    movingS: entry.summary.moving_s || entry.summary.elapsed_s || 60,
-    distanceM: entry.summary.distance_m || 0,
-    elevGainM: entry.summary.elev_gain_m || 0,
-    avgHr: entry.summary.avg_hr_bpm,
-    maxHr: entry.summary.max_hr_bpm,
-    sportFamily: entry.sport_family,
-    tempC: wx?.temp_c ?? null,
-    records,
-  });
+  return {
+    entry,
+    wx,
+    fitArgs: {
+      startUnixS,
+      elapsedS: entry.summary.elapsed_s || entry.summary.moving_s || 60,
+      movingS: entry.summary.moving_s || entry.summary.elapsed_s || 60,
+      distanceM: entry.summary.distance_m || 0,
+      elevGainM: entry.summary.elev_gain_m || 0,
+      avgHr: entry.summary.avg_hr_bpm,
+      maxHr: entry.summary.max_hr_bpm,
+      sportFamily: entry.sport_family,
+      tempC: wx?.temp_c ?? null,
+      records,
+    },
+  };
+}
+
+async function buildWorkoutFit(canonicalId, device = 'default') {
+  const { fitArgs } = await buildWorkoutFitPayload(canonicalId, device);
+  return fitEncoder.encodeWorkoutFit(fitArgs);
+}
+
+async function pushWorkout(canonicalId, device = 'default') {
+  const { entry, wx, fitArgs } = await buildWorkoutFitPayload(canonicalId, device);
+
+  const pushState = readPushState().pushes[canonicalId];
+  if (entry.sources?.strava?.id && pushState?.status === 'synced') {
+    return { ok: true, status: 'already_synced', strava_activity_id: entry.sources.strava.id };
+  }
+
+  const token = await getValidAccessToken();
+  const ann = endurance.getAnnotations().annotations[canonicalId] || {};
+  const shoesRes = await endurance.getShoesWithMileage(device);
+  const shoe = shoesRes.shoes.find((s) => s.shoe_id === ann.shoe_id || (ann.shoe_id == null && s.is_default_for_run));
+
+  const fitGz = fitEncoder.encodeWorkoutFitGz(fitArgs);
 
   savePushEntry(canonicalId, { status: 'pending', bytes_gz: fitGz.length });
 
@@ -397,4 +435,5 @@ async function pushWorkout(canonicalId, device = 'default') {
 module.exports = {
   getStatus,
   pushWorkout,
+  buildWorkoutFit,
 };
