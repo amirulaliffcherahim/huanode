@@ -265,7 +265,11 @@ function handleAnalytics(q) {
   }
 
   score = clamp(Math.round(score), 10, 100);
-  const label = score >= 80 ? 'Optimal' : score >= 60 ? 'Ready' : score >= 40 ? 'Moderate' : 'Recover';
+  // Never publish a confident score with zero recovery telemetry.
+  const hasRecovery = (rhr7 != null && rhr28 != null) || totalSleepMin > 0 || spo2Min7 != null;
+  const readiness = hasRecovery
+    ? { score, label: score >= 80 ? 'Optimal' : score >= 60 ? 'Ready' : score >= 40 ? 'Moderate' : 'Recover', components }
+    : { score: null, label: 'No data', components };
 
   // Plain-language callouts
   const insights = [];
@@ -317,7 +321,7 @@ function handleAnalytics(q) {
   return {
     device,
     days,
-    readiness: { score, label, components },
+    readiness,
     baselines: {
       avgSteps7d,
       avgSteps28d,

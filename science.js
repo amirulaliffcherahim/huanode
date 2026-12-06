@@ -756,7 +756,40 @@ function computeReadiness({
       wSum += w;
     }
   }
-  const score = wSum > 0 ? clamp(Math.round(vSum / wSum), 15, 100) : 75;
+  const hasRecovery = rhrComp != null || sleepComp != null || hrvComp != null;
+  const recoveryDrivers = [rhrComp, sleepComp, hrvComp].filter((v) => v != null).length;
+  const confidence =
+    !hasRecovery
+      ? 'none'
+      : recoveryDrivers >= 2 && (hrvComp != null || sleepComp != null)
+        ? 'high'
+        : recoveryDrivers >= 2
+          ? 'medium'
+          : 'low';
+
+  // No physiology at all (unworn band, no sleep, no RHR, no HRV): never emit a
+  // confident green score. Either no_data, or load_only when TSB exists.
+  if (!hasRecovery) {
+    const loadOnly = loadComp != null && tsb != null;
+    return {
+      rhr_z_score: rhrZ,
+      rhr_swc_status: rhrSwc,
+      readiness: {
+        score: null,
+        band: loadOnly ? 'load_only' : 'no_data',
+        confidence: 'none',
+        multi_signal_flags: flags,
+        drivers: {
+          rhr_component: rhrComp,
+          sleep_component: sleepComp,
+          load_component: loadComp,
+          hrv_component: hrvComp,
+        },
+      },
+    };
+  }
+
+  const score = clamp(Math.round(vSum / wSum), 15, 100);
   const band =
     flags.length >= 2 || score < 55
       ? 'dial_back'
@@ -770,6 +803,7 @@ function computeReadiness({
     readiness: {
       score,
       band,
+      confidence,
       multi_signal_flags: flags,
       drivers: {
         rhr_component: rhrComp,

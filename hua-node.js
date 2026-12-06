@@ -280,7 +280,8 @@ const server = http.createServer((req, res) => {
 
   // ---------- sync command queue + run plans/schedules + events ----------
   if (u.pathname.startsWith('/api/sync/') ||
-      u.pathname.startsWith('/api/workouts/') ||
+      (u.pathname.startsWith('/api/workouts/') &&
+       u.pathname !== '/api/workouts/annotate') ||
       u.pathname === '/api/events') {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
     if (req.method === 'POST') {

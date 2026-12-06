@@ -110,7 +110,9 @@ console.log('Running Suite 1 — Adversarial Math & FIT Fuzzer...');
     tstMin: null, sri14d: null, tsb: null, monotony7d: null, monotonyFlag: false,
   });
   assertNoNaN(rdy, 'all-null readiness');
-  assert(rdy.readiness.score >= 70 && rdy.readiness.score <= 85);
+  assert.strictEqual(rdy.readiness.score, null);
+  assert.strictEqual(rdy.readiness.confidence, 'none');
+  assert(['no_data', 'load_only'].includes(rdy.readiness.band));
 }
 
 console.log('ALL SUITE 1 ADVERSARIAL FUZZ TESTS PASSED!');
