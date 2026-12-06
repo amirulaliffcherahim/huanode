@@ -261,7 +261,7 @@ async function getActivityDetail(activityId) {
       const [laps, eff, seg, str] = await Promise.all([
         pool.query('SELECT lap_index, name, distance, moving_time, elapsed_time, total_elevation_gain, average_speed, average_heartrate, max_heartrate, average_cadence FROM activity_laps WHERE activity_id = $1 ORDER BY lap_index ASC', [id]),
         pool.query('SELECT name, distance_m, elapsed_time, moving_time, pr_rank FROM best_efforts WHERE activity_id = $1 ORDER BY distance_m ASC', [id]),
-        pool.query('SELECT name, distance, elapsed_time, moving_time, pr_rank FROM segment_efforts WHERE activity_id = $1 ORDER BY start_index ASC LIMIT 50', [id]),
+        pool.query('SELECT segment_name AS name, distance, elapsed_time, moving_time, pr_rank FROM segment_efforts WHERE activity_id = $1 ORDER BY start_date ASC LIMIT 50', [id]),
         pool.query('SELECT type, original_size, data FROM activity_streams WHERE activity_id = $1', [id]),
       ]);
       const streams = {};
