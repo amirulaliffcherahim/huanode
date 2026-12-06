@@ -14,6 +14,8 @@ const readline = require('readline');
 const store = require('./health-store');
 const analytics = require('./analytics');
 const queue = require('./sync-queue');
+const science = require('./science');
+const endurance = require('./endurance-store');
 
 const DEFAULT_DEVICE = process.env.HUABAND_DEVICE || '';
 
@@ -183,6 +185,53 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'get_readiness_brief',
+    description: 'Get Nocturnal RHR z-score, SRI, TST, TSB, Monotony, and multi-signal fatigue flags.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        device: { type: 'string' },
+        days: { type: 'number', description: 'Window in days (default 14)' },
+      },
+    },
+  },
+  {
+    name: 'analyze_run',
+    description: 'Deep-dive analysis of a run: Minetti GAP, HAP, cadence-lock %, EF, Aerobic Decoupling, TRIMP, and VDOT pacing accuracy.',
+    inputSchema: {
+      type: 'object',
+      required: ['workout_id'],
+      properties: {
+        workout_id: { type: 'string', description: 'canonical_id (w_<epoch>_run) or Strava activity id' },
+        device: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'get_endurance_trajectory',
+    description: 'Get Effective VO2max trend, VDOT, HM/Marathon Shape %, race predictions, PMC, and Seiler 3-zone TID.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        weeks: { type: 'number', description: 'Lookback weeks (default 12)' },
+        device: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'prescribe_heat_adjusted_paces',
+    description: 'Convert current calibrated VDOT E/M/T/I/R paces into heat/dew-point adjusted target paces.',
+    inputSchema: {
+      type: 'object',
+      required: ['temp_c', 'rh_pct'],
+      properties: {
+        temp_c: { type: 'number', description: 'Air temperature in Celsius' },
+        rh_pct: { type: 'number', description: 'Relative humidity (0-100)' },
+        device: { type: 'string' },
+      },
+    },
+  },
 ];
 
 function qParams(obj) {
@@ -193,10 +242,50 @@ function qParams(obj) {
   return sp;
 }
 
-function callTool(name, args) {
+async function callTool(name, args) {
   const a = args || {};
   const device = a.device || DEFAULT_DEVICE;
   switch (name) {
+    case 'get_readiness_brief': {
+      const pmc = await endurance.getPmcResponse(a.days || 14, device);
+      const latest = pmc.latest_day;
+      return {
+        date: latest?.date || null,
+        readiness: latest?.readiness || null,
+        recovery: latest?.recovery || null,
+        pmc: latest?.pmc || null,
+        days_included: pmc.series.length,
+      };
+    }
+    case 'analyze_run': {
+      const res = await endurance.analyzeRun(a.workout_id, { device });
+      if (!res) throw new Error(`Workout not found: ${a.workout_id}`);
+      return {
+        canonical_id: res.analytics.canonical_id,
+        quality: res.analytics.quality,
+        summary: res.analytics.summary,
+        load: res.analytics.load,
+        physiology: res.analytics.physiology,
+        best_efforts: res.analytics.best_efforts,
+        annotation: res.annotation,
+        weather: res.weather,
+      };
+    }
+    case 'get_endurance_trajectory': {
+      const days = Math.max(14, Number(a.weeks || 12) * 7);
+      const pmc = await endurance.getPmcResponse(days, device);
+      return {
+        latest_fitness: pmc.latest_day?.fitness || null,
+        latest_pmc: pmc.latest_day?.pmc || null,
+        tid_windows: pmc.tid_windows,
+        shoes: (await endurance.getShoesWithMileage(device)).shoes,
+      };
+    }
+    case 'prescribe_heat_adjusted_paces': {
+      const pmc = await endurance.getPmcResponse(7, device);
+      const vdot = pmc.latest_day?.fitness?.vdot_current || endurance.getProfile().vdot.current_vdot || 30.8;
+      return science.vdotTrainingPaces(vdot, Number(a.temp_c), Number(a.rh_pct));
+    }
     case 'get_health_summary':
       return store.handleSummary(qParams({ device, days: a.days || 7 }));
     case 'get_analytics':
@@ -269,20 +358,19 @@ rl.on('line', (line) => {
     return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
   }
   if (req.method === 'tools/call') {
-    try {
-      const out = callTool(req.params?.name, req.params?.arguments);
-      return send({
+    Promise.resolve()
+      .then(() => callTool(req.params?.name, req.params?.arguments))
+      .then((out) => send({
         jsonrpc: '2.0',
         id,
         result: { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] },
-      });
-    } catch (e) {
-      return send({
+      }))
+      .catch((e) => send({
         jsonrpc: '2.0',
         id,
         result: { isError: true, content: [{ type: 'text', text: e.message }] },
-      });
-    }
+      }));
+    return;
   }
   if (id !== undefined) {
     send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${req.method}` } });

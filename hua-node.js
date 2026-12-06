@@ -28,6 +28,8 @@ const analytics = require('./analytics.js');
 const queue = require('./sync-queue.js');
 const wfMaker = require('./watchface-maker.js');
 const strava = require('./strava-store.js');
+const science = require('./science.js');
+const endurance = require('./endurance-store.js');
 
 const PORT = Number(process.env.PORT || 8787);
 const NTRIP_URL = process.env.NTRIP_URL || '';       // e.g. http://user:pass@caster:2101/MOUNT
@@ -301,6 +303,77 @@ const server = http.createServer((req, res) => {
       case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulesGet(u.searchParams));
       case '/api/events': return store.json(res, 200, queue.handleEventsGet(u.searchParams));
       default: return store.json(res, 404, { error: 'unknown endpoint' });
+    }
+  }
+
+  // ---------- Endurance Science Engine v1 (PMC, Run Deep-Dive, Paces, Profile, Shoes) ----------
+  if (u.pathname.startsWith('/api/analytics/') ||
+      u.pathname === '/api/workouts/annotate' ||
+      u.pathname === '/api/profile' ||
+      u.pathname === '/api/shoes') {
+    if (needsToken) return store.json(res, 401, { error: 'bad token' });
+    const device = u.searchParams.get('device') || 'default';
+
+    if (u.pathname === '/api/analytics/pmc' && req.method === 'GET') {
+      const days = Number(u.searchParams.get('days') || 90);
+      return endurance.getPmcResponse(days, device)
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname.startsWith('/api/analytics/run/') && req.method === 'GET') {
+      const id = decodeURIComponent(u.pathname.slice('/api/analytics/run/'.length));
+      const force = u.searchParams.get('force') === '1';
+      return endurance.analyzeRun(id, { force, device })
+        .then((out) => out ? store.json(res, 200, out) : store.json(res, 404, { error: 'run not found' }))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/analytics/paces' && req.method === 'GET') {
+      const tempC = u.searchParams.has('temp_c') ? Number(u.searchParams.get('temp_c')) : null;
+      const rhPct = u.searchParams.has('rh_pct') ? Number(u.searchParams.get('rh_pct')) : null;
+      return endurance.getPmcResponse(7, device)
+        .then((pmc) => {
+          const vdot = pmc.latest_day?.fitness?.vdot_current || endurance.getProfile().vdot.current_vdot || 30.8;
+          return store.json(res, 200, science.vdotTrainingPaces(vdot, tempC, rhPct));
+        })
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/workouts/annotate' && req.method === 'POST') {
+      return store.readBody(req, (err, body) => {
+        if (err) return store.json(res, 400, { error: err.message });
+        try {
+          const annotation = endurance.saveAnnotation(body || {});
+          const cid = String(body.canonical_id);
+          return endurance.analyzeRun(cid, { force: true, device })
+            .then((recomp) => store.json(res, 200, {
+              ok: true,
+              canonical_id: cid,
+              annotation,
+              recomputed_summary: recomp?.analytics?.summary || null,
+            }))
+            .catch((e) => store.json(res, 500, { error: e.message }));
+        } catch (e) {
+          return store.json(res, 400, { error: e.message });
+        }
+      });
+    }
+    if (u.pathname === '/api/profile' && req.method === 'GET') {
+      return store.json(res, 200, endurance.getProfile());
+    }
+    if (u.pathname === '/api/profile' && (req.method === 'PATCH' || req.method === 'POST')) {
+      return store.readBody(req, (err, body) => {
+        if (err) return store.json(res, 400, { error: err.message });
+        try {
+          const updated = endurance.patchProfile(body || {});
+          return store.json(res, 200, updated);
+        } catch (e) {
+          return store.json(res, 400, { error: e.message });
+        }
+      });
+    }
+    if (u.pathname === '/api/shoes' && req.method === 'GET') {
+      return endurance.getShoesWithMileage(device)
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
     }
   }
 
