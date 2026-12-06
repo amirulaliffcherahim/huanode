@@ -27,6 +27,7 @@ const store = require('./health-store.js');
 const analytics = require('./analytics.js');
 const queue = require('./sync-queue.js');
 const wfMaker = require('./watchface-maker.js');
+const hwtUnpack = require('./hwt-unpack.js');
 const strava = require('./strava-store.js');
 const science = require('./science.js');
 const endurance = require('./endurance-store.js');
@@ -597,11 +598,24 @@ const server = http.createServer((req, res) => {
     const name = decodeURIComponent(u.pathname.slice('/api/watchfaces/'.length));
     const buf = wfMaker.readWatchface(name);
     if (!buf) return store.json(res, 404, { error: 'not found' });
+    // A .hwt is a container: the band needs the inner watchface.bin payload.
+    // Peel it here so a Theme Studio export installs without manual unzipping.
+    const unpacked = hwtUnpack.unpackHwt(buf);
+    if (!unpacked) {
+      return store.json(res, 422, {
+        error: 'no watchface payload inside',
+        steps: hwtUnpack.readZip(buf) ? undefined : ['not a zip'],
+      });
+    }
+    const out = unpacked.payload;
     res.writeHead(200, {
       'content-type': 'application/octet-stream',
-      'content-length': buf.length,
+      'content-length': out.length,
+      'x-huaband-payload-bytes': String(out.length),
+      'x-huaband-container-bytes': String(buf.length),
+      'x-huaband-unpack': unpacked.steps.join(' > '),
     });
-    return res.end(buf);
+    return res.end(out);
   }
 
   if (u.pathname === '/api/health') {
