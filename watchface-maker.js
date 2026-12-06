@@ -351,12 +351,13 @@ function makeChalkboardBmp({
   drawText(avgHr != null ? `${Math.round(avgHr)}` : '--', 72, 218, 1, ...white);
 
   drawText('STEP/DAY', 14, 238, 1, ...blue);
-  if (ctl != null) drawText(`CTL ${Math.round(ctl)}`, 14, 252, 1, ...dim);
+  drawText('CTL', 14, 262, 1, ...dim);
+  if (ctl != null) drawText(`${Math.round(ctl)}`, 40, 262, 1, ...dim);
 
   for (let i = 0; i < 8; i++) {
     const bx = 18 + i * 10;
     const c = i < 5 ? white : dim;
-    for (let k = 0; k < 16; k++) fillRect(bx + (k >> 1), 322 - k, 3, 2, ...c);
+    for (let k = 0; k < 16; k++) fillRect(bx + (k >> 1), 336 - k, 3, 2, ...c);
   }
 
   // Right: TEMP / PULSE / PWR
@@ -364,20 +365,19 @@ function makeChalkboardBmp({
   drawText('TEMP.', 130, 184, 1, ...blue);
   dashedH(splitX + 6, width - 12, 198, ...dim);
 
-  fillRect(126, 208, 4, 3, ...red);
-  fillRect(132, 208, 4, 3, ...red);
-  fillRect(125, 211, 12, 4, ...red);
-  fillRect(127, 215, 8, 3, ...red);
-  fillRect(130, 218, 2, 2, ...red);
-  drawText('-BPM-', 126, 250, 1, ...white);
-  drawText('PULSE', 126, 262, 1, ...red);
-  dashedH(splitX + 6, width - 12, 276, ...dim);
+  fillRect(126, 210, 4, 3, ...red);
+  fillRect(132, 210, 4, 3, ...red);
+  fillRect(125, 213, 12, 4, ...red);
+  fillRect(127, 217, 8, 3, ...red);
+  fillRect(130, 220, 2, 2, ...red);
+  drawText('PULSE', 126, 240, 1, ...red);
+  dashedH(splitX + 6, width - 12, 256, ...dim);
 
-  fillRect(126, 286, 5, 2, ...yellow);
-  fillRect(124, 288, 5, 2, ...yellow);
-  fillRect(126, 290, 5, 2, ...yellow);
-  fillRect(125, 292, 3, 3, ...yellow);
-  drawText('PWR.', 138, 288, 1, ...yellow);
+  fillRect(126, 268, 5, 2, ...yellow);
+  fillRect(124, 270, 5, 2, ...yellow);
+  fillRect(126, 272, 5, 2, ...yellow);
+  fillRect(125, 274, 3, 3, ...yellow);
+  drawText('PWR.', 138, 268, 1, ...yellow);
   return buf;
 }
 
@@ -424,9 +424,9 @@ function createWatchface({
   <widget type="time_hour" x="28" y="46" fontSize="52" color="#F1F5F9" />
   <widget type="time_minute" x="104" y="46" fontSize="52" color="#44B2F5" />
   <widget type="date" x="24" y="124" fontSize="20" color="#F1F5F9" />
-  <widget type="steps" x="14" y="274" fontSize="22" color="#F1F5F9" />
-  <widget type="heart_rate" x="128" y="226" fontSize="20" color="#F1F5F9" />
-  <widget type="battery" x="128" y="314" fontSize="18" color="#F1F5F9" />
+  <widget type="steps" x="74" y="235" fontSize="13" color="#F1F5F9" />
+  <widget type="heart_rate" x="146" y="206" fontSize="17" color="#F1F5F9" />
+  <widget type="battery" x="124" y="286" fontSize="17" color="#F1F5F9" />
 </watchface>
 `
     : `<?xml version="1.0" encoding="utf-8"?>
