@@ -250,8 +250,9 @@ async function buildWorkoutIndex(device = 'default') {
   });
   const workouts = { ...existing.workouts };
 
+  // Projected read: never materialise 1 Hz tracks for the whole archive.
   const bandRows = healthStore.dedupeBy(
-    healthStore.readAll('workouts', device),
+    healthStore.readAllProjected('workouts', device, ['track']),
     (r) => r.number || r.startTime
   );
   const stravaRes = await stravaStore.getActivities(new URLSearchParams('limit=500'));
@@ -352,7 +353,9 @@ async function buildWorkoutIndex(device = 'default') {
       };
       workouts[cid] = entry;
     }
-    const hasTrack = Array.isArray(b.track) && b.track.length > 5;
+    // Tracks are stripped in the index; the summary still advertises whether
+    // one exists (has_track flag is derived later from the raw record on demand).
+    const hasTrack = b.has_track === true;
     entry.sources.band = {
       id: bandId,
       number: b.number,
@@ -446,6 +449,31 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       cadArr = det.streams.cadence || [];
       latlng = det.streams.latlng || [];
       velArr = det.streams.velocity_smooth || [];
+    }
+  }
+
+  // Band-only workout: lazily load just this one record (tracks are not kept in
+  // memory for the whole archive).
+  if (!timeS.length && entry.sources?.band?.number != null) {
+    const bw = healthStore.readWorkoutByNumber(device, entry.sources.band.number);
+    if (bw && Array.isArray(bw.track) && bw.track.length > 1) {
+      let cum = 0;
+      for (let i = 0; i < bw.track.length; i++) {
+        const p = bw.track[i] || {};
+        const t = Number(p.timestampSec ?? p.ts ?? 0);
+        const lat = p.lat;
+        const lon = p.lon;
+        if (i > 0 && lat != null && bw.track[i - 1].lat != null) {
+          cum += S.haversineM(bw.track[i - 1].lat, bw.track[i - 1].lon, lat, lon);
+        }
+        timeS.push(t);
+        distM.push(Number(p.distance ?? cum));
+        altM.push(p.altitude ?? p.alt ?? null);
+        hrArr.push(p.heartRate ?? p.hr ?? null);
+        cadArr.push(p.cadence ?? null);
+        latlng.push(lat != null && lon != null ? [lat, lon] : null);
+        velArr.push(p.speed ?? null);
+      }
     }
   }
 

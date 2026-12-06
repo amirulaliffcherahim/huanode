@@ -87,6 +87,57 @@ function readAll(kind, device) {
   return out;
 }
 
+/**
+ * Like readAll, but drops heavy keys per record (default: 1 Hz `track`).
+ * Peak memory stays near one decoded line instead of the whole payload.
+ */
+function readAllProjected(kind, device, dropKeys = ['track']) {
+  const f = fileFor(kind, device);
+  if (!fs.existsSync(f)) return [];
+  const out = [];
+  const raw = fs.readFileSync(f, 'utf8');
+  let start = 0;
+  while (start < raw.length) {
+    let end = raw.indexOf('\n', start);
+    if (end < 0) end = raw.length;
+    const t = raw.slice(start, end).trim();
+    start = end + 1;
+    if (!t) continue;
+    try {
+      const rec = unseal(t);
+      if (!rec) continue;
+      for (const k of dropKeys) {
+        if (k === 'track') {
+          rec.has_track = Array.isArray(rec.track) && rec.track.length > 5;
+        }
+        delete rec[k];
+      }
+      out.push(rec);
+    } catch (_) {}
+  }
+  return out;
+}
+
+/** Lazily load one workout (with its 1 Hz track) by band workout number. */
+function readWorkoutByNumber(device, number) {
+  const f = fileFor('workouts', device);
+  if (!fs.existsSync(f)) return null;
+  const raw = fs.readFileSync(f, 'utf8');
+  let start = 0;
+  while (start < raw.length) {
+    let end = raw.indexOf('\n', start);
+    if (end < 0) end = raw.length;
+    const t = raw.slice(start, end).trim();
+    start = end + 1;
+    if (!t) continue;
+    try {
+      const rec = unseal(t);
+      if (rec && Number(rec.number) === Number(number)) return rec;
+    } catch (_) {}
+  }
+  return null;
+}
+
 function readJsonlForDevices(kind) {
   ensureDir();
   const out = [];
@@ -104,31 +155,62 @@ function resealAll() {
   ensureDir();
   let files = 0;
   let lines = 0;
+  const CHUNK = 1 << 20;
   for (const f of fs.readdirSync(DATA_DIR)) {
     if (!f.endsWith('.jsonl')) continue;
     const full = path.join(DATA_DIR, f);
-    const raw = fs.readFileSync(full, 'utf8').split(NL);
+    const tmp = `${full}.reseal.tmp`;
+    const inFd = fs.openSync(full, 'r');
+    const outFd = fs.openSync(tmp, 'w');
     let changed = false;
-    const out = [];
-    for (const line of raw) {
-      const t = line.trim();
-      if (!t) continue;
-      if (t.startsWith('v1:')) {
-        out.push(t);
-        continue;
+    let carry = '';
+    try {
+      const buf = Buffer.allocUnsafe(CHUNK);
+      for (;;) {
+        const n = fs.readSync(inFd, buf, 0, CHUNK, null);
+        if (n <= 0) break;
+        carry += buf.toString('utf8', 0, n);
+        let nl;
+        while ((nl = carry.indexOf(NL)) >= 0) {
+          const t = carry.slice(0, nl).trim();
+          carry = carry.slice(nl + 1);
+          if (!t) continue;
+          if (t.startsWith('v1:')) {
+            fs.writeSync(outFd, t + NL);
+            continue;
+          }
+          try {
+            fs.writeSync(outFd, seal(JSON.parse(t)) + NL);
+            changed = true;
+            lines += 1;
+          } catch (_) {
+            fs.writeSync(outFd, t + NL);
+          }
+        }
       }
-      try {
-        out.push(seal(JSON.parse(t)));
-        changed = true;
-        lines += 1;
-      } catch (_) {
-        // unparseable legacy line - keep as-is so nothing is lost
-        out.push(t);
+      const tail = carry.trim();
+      if (tail) {
+        if (tail.startsWith('v1:')) {
+          fs.writeSync(outFd, tail + NL);
+        } else {
+          try {
+            fs.writeSync(outFd, seal(JSON.parse(tail)) + NL);
+            changed = true;
+            lines += 1;
+          } catch (_) {
+            fs.writeSync(outFd, tail + NL);
+          }
+        }
       }
+    } finally {
+      fs.closeSync(inFd);
+      fs.closeSync(outFd);
     }
     if (changed) {
-      fs.writeFileSync(full, out.join(NL) + NL);
+      fs.renameSync(tmp, full);
       files += 1;
+    } else {
+      try { fs.unlinkSync(tmp); } catch (_) {}
     }
   }
   return { files, lines };
@@ -453,6 +535,8 @@ module.exports = {
   handleState,
   handleSummary,
   readAll,
+  readAllProjected,
+  readWorkoutByNumber,
   append,
   dedupeBy,
   readBody,

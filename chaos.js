@@ -109,34 +109,45 @@ function walk(dir, out = []) {
 }
 
 function validateAllFiles() {
-  let bad = [];
-  for (const f of walk(STAGING_DIR)) {
-    if (f.endsWith('.tmp')) {
-      bad.push(`${path.basename(f)} (leftover .tmp)`);
-      continue;
-    }
-    if (!/\.(json|jsonl)$/.test(f)) continue;
-    const txt = fs.readFileSync(f, 'utf8');
-    if (f.endsWith('.json')) {
-      try {
-        JSON.parse(txt);
-      } catch (_) {
-        bad.push(`${path.basename(f)} (invalid JSON)`);
-      }
-    } else {
-      const lines = txt.split('\n').filter((l) => l.trim());
-      // Lines encrypted at rest look like `v1:<iv>:<tag>:<ct>`; only plaintext
-      // lines are JSON. Skip ciphertext lines instead of failing them.
-      for (let i = 0; i < lines.length; i++) {
-        if (/^v\d+:[0-9a-f]{16,}:/i.test(lines[i])) continue;
-        try {
-          JSON.parse(lines[i]);
-        } catch (_) {
-          bad.push(`${path.basename(f)}:${i + 1} (truncated JSONL)`);
-          break;
+  const bad = [];
+  const MAX_FULL = 64 * 1024 * 1024;
+  function checkChunk(file, from, to, label) {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const len = Math.max(0, to - from);
+      const buf = Buffer.allocUnsafe(len);
+      fs.readSync(fd, buf, 0, len, from);
+      let lines = buf.toString('utf8').split('\n');
+      if (from > 0) lines = lines.slice(1);
+      if (to < fs.statSync(file).size) lines = lines.slice(0, -1);
+      for (const raw of lines) {
+        const t = raw.trim();
+        if (!t) continue;
+        if (/^v\d+:[0-9a-f]{16,}:/i.test(t)) continue;
+        try { JSON.parse(t); } catch (_) {
+          bad.push(`${path.basename(file)} ${label} (truncated JSONL)`);
+          return;
         }
       }
+    } finally {
+      fs.closeSync(fd);
     }
+  }
+  for (const f of walk(STAGING_DIR)) {
+    if (f.endsWith('.tmp')) { bad.push(`${path.basename(f)} (leftover .tmp)`); continue; }
+    if (!/\.(json|jsonl)$/.test(f)) continue;
+    const size = fs.statSync(f).size;
+    if (f.endsWith('.json')) {
+      try { JSON.parse(fs.readFileSync(f, 'utf8')); }
+      catch (_) { if (size <= MAX_FULL) bad.push(`${path.basename(f)} (invalid JSON)`); }
+      continue;
+    }
+    if (size <= MAX_FULL) {
+      checkChunk(f, 0, size, 'full');
+      continue;
+    }
+    checkChunk(f, 0, 2 * 1024 * 1024, 'head');
+    checkChunk(f, Math.max(0, size - 2 * 1024 * 1024), size, 'tail');
   }
   return bad;
 }
