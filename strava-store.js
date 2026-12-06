@@ -337,7 +337,18 @@ async function getActivityDetail(activityId) {
 
 function triggerSync() {
   return new Promise((resolve) => {
-    if (!fs.existsSync(SYNC_SCRIPT)) {
+    if (process.env.STRAVA_INBOUND_ENABLED === 'false') {
+      return getStats().then((st) =>
+        resolve({
+          ok: true,
+          mode: 'inbound-frozen',
+          message: 'Strava inbound is frozen (HuaBand is single source of truth)',
+          counts: st.counts,
+          source: st.source,
+        })
+      );
+    }
+    if (!SYNC_SCRIPT || !fs.existsSync(SYNC_SCRIPT)) {
       jsonCache = { mtimeMs: 0, data: null };
       return getStats().then((st) =>
         resolve({ ok: true, mode: 'reloaded-snapshot', counts: st.counts, source: st.source })

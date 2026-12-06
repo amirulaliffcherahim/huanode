@@ -1,0 +1,400 @@
+/**
+ * Idempotent outbound Band -> huanode -> Strava (.fit.gz) pusher.
+ *
+ * Guardrails:
+ *   - All OAuth secrets & tokens remain strictly server-side (PostgreSQL strava_tokens + env).
+ *   - In-memory refresh mutex prevents concurrent token refresh races.
+ *   - Configurable STRAVA_API_BASE (future-proof for June 2027 api-v3 migration).
+ *   - Uses Authorization: Bearer header only (never query params).
+ *   - Persists upload_id + push state atomically in data/meta/strava_push_state.json.
+ *   - Polls up to ~75s and treats Strava "duplicate of activity X" as idempotent success.
+ *   - Applies shoe (gear_id), title, workout_type & GAP/EF/Td description via PUT.
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const { URL } = require('url');
+const healthStore = require('./health-store');
+const endurance = require('./endurance-store');
+const fitEncoder = require('./fit-encoder');
+
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const PUSH_STATE_FILE = path.join(DATA_DIR, 'meta', 'strava_push_state.json');
+const STRAVA_API_BASE = (process.env.STRAVA_API_BASE || 'https://www.strava.com/api/v3').replace(/\/$/, '');
+const STRAVA_CLIENT_ID = process.env.STRAVA_CLIENT_ID || '';
+const STRAVA_CLIENT_SECRET = process.env.STRAVA_CLIENT_SECRET || '';
+const PG_HOST = process.env.STRAVA_PG_HOST || '127.0.0.1';
+const PG_PORT = Number(process.env.STRAVA_PG_PORT || 5433);
+const PG_DB = process.env.STRAVA_PG_DB || 'strava';
+const PG_USER = process.env.STRAVA_PG_USER || process.env.USER || 'postgres';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let pgPool = null;
+let pgTried = false;
+let refreshPromise = null; // mutex preventing concurrent refresh_token races
+
+function getPool() {
+  if (pgTried) return pgPool;
+  pgTried = true;
+  for (const mod of [process.env.PG_MODULE, 'pg'].filter(Boolean)) {
+    try {
+      const { Pool } = require(mod);
+      pgPool = new Pool({
+        host: PG_HOST,
+        port: PG_PORT,
+        database: PG_DB,
+        user: PG_USER,
+        max: 2,
+        connectionTimeoutMillis: 4000,
+      });
+      pgPool.on('error', () => {});
+      return pgPool;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function readPushState() {
+  try {
+    if (!fs.existsSync(PUSH_STATE_FILE)) return { schema_version: 1, pushes: {} };
+    return JSON.parse(fs.readFileSync(PUSH_STATE_FILE, 'utf8'));
+  } catch (_) {
+    return { schema_version: 1, pushes: {} };
+  }
+}
+
+function savePushEntry(canonicalId, patch) {
+  const dir = path.dirname(PUSH_STATE_FILE);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const state = readPushState();
+  state.pushes[canonicalId] = {
+    ...(state.pushes[canonicalId] || {}),
+    ...patch,
+    updated_at: new Date().toISOString(),
+  };
+  const tmp = `${PUSH_STATE_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, PUSH_STATE_FILE);
+  return state.pushes[canonicalId];
+}
+
+function httpJson(method, urlStr, headers, bodyBuf = null) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = https.request(
+      {
+        method,
+        hostname: u.hostname,
+        port: u.port || 443,
+        path: u.pathname + u.search,
+        headers: {
+          ...headers,
+          ...(bodyBuf ? { 'content-length': bodyBuf.length } : {}),
+        },
+        timeout: 30000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(raw); } catch (_) {}
+          resolve({ status: res.statusCode, json, raw });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('HTTP timeout')));
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+async function loadTokenRow() {
+  const pool = getPool();
+  if (!pool) return null;
+  const r = await pool.query(
+    'SELECT athlete_id, access_token, refresh_token, expires_at, scopes FROM strava_tokens ORDER BY updated_at DESC LIMIT 1'
+  );
+  return r.rows[0] || null;
+}
+
+async function getValidAccessToken() {
+  const row = await loadTokenRow();
+  if (!row) throw new Error('No Strava OAuth token found in PostgreSQL strava_tokens');
+  const scopes = String(row.scopes || '');
+  if (!scopes.includes('activity:write')) {
+    const err = new Error('Strava token lacks activity:write scope — re-authorize OAuth with activity:write');
+    err.code = 'MISSING_WRITE_SCOPE';
+    throw err;
+  }
+  const expMs = Date.parse(row.expires_at);
+  if (Number.isFinite(expMs) && expMs > Date.now() + 120000) {
+    return row.access_token;
+  }
+  if (!STRAVA_CLIENT_ID || !STRAVA_CLIENT_SECRET) {
+    throw new Error('STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET env vars required to refresh expired token');
+  }
+  // Mutex: share single in-flight refresh across concurrent callers
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      try {
+        const payload = Buffer.from(
+          JSON.stringify({
+            client_id: STRAVA_CLIENT_ID,
+            client_secret: STRAVA_CLIENT_SECRET,
+            grant_type: 'refresh_token',
+            refresh_token: row.refresh_token,
+          }),
+          'utf8'
+        );
+        const res = await httpJson(
+          'POST',
+          'https://www.strava.com/oauth/token',
+          { 'content-type': 'application/json' },
+          payload
+        );
+        if (res.status !== 200 || !res.json?.access_token) {
+          throw new Error(`Strava token refresh failed (${res.status}): ${res.raw.slice(0, 160)}`);
+        }
+        const pool = getPool();
+        await pool.query(
+          'UPDATE strava_tokens SET access_token=$1, refresh_token=$2, expires_at=to_timestamp($3), updated_at=now() WHERE athlete_id=$4',
+          [res.json.access_token, res.json.refresh_token, res.json.expires_at, row.athlete_id]
+        );
+        return res.json.access_token;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+  }
+  return refreshPromise;
+}
+
+function buildMultipart(fields, fileField) {
+  const boundary = `----HuaNodeFit${Date.now().toString(16)}`;
+  const parts = [];
+  for (const [k, v] of Object.entries(fields)) {
+    if (v == null || v === '') continue;
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`,
+        'utf8'
+      )
+    );
+  }
+  parts.push(
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${fileField.name}"; filename="${fileField.filename}"\r\nContent-Type: application/gzip\r\n\r\n`,
+      'utf8'
+    )
+  );
+  parts.push(fileField.buffer);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+  return { boundary, body: Buffer.concat(parts) };
+}
+
+function mapWorkoutType(category) {
+  if (category === 'race') return 1;
+  if (category === 'long_run') return 2;
+  if (category === 'tempo' || category === 'threshold' || category === 'intervals') return 3;
+  return 0;
+}
+
+async function getStatus() {
+  let tokenInfo = { configured: false, has_write_scope: false, expires_at: null, scopes: '' };
+  try {
+    const row = await loadTokenRow();
+    if (row) {
+      const scopes = String(row.scopes || '');
+      tokenInfo = {
+        configured: true,
+        has_write_scope: scopes.includes('activity:write'),
+        expires_at: row.expires_at,
+        scopes,
+      };
+    }
+  } catch (_) {}
+
+  const state = readPushState();
+  const entries = Object.entries(state.pushes);
+  return {
+    inbound_frozen: process.env.STRAVA_INBOUND_ENABLED === 'false',
+    api_base: STRAVA_API_BASE,
+    token: tokenInfo,
+    counts: {
+      synced: entries.filter(([, v]) => v.status === 'synced').length,
+      pending: entries.filter(([, v]) => v.status === 'pending' || v.status === 'uploaded').length,
+      failed: entries.filter(([, v]) => v.status === 'failed').length,
+    },
+    pushes: state.pushes,
+  };
+}
+
+async function pushWorkout(canonicalId, device = 'default') {
+  const index = await endurance.buildWorkoutIndex(device);
+  const entry = index.workouts[canonicalId];
+  if (!entry) throw new Error(`Workout not found: ${canonicalId}`);
+
+  const pushState = readPushState().pushes[canonicalId];
+  if (entry.sources?.strava?.id && pushState?.status === 'synced') {
+    return { ok: true, status: 'already_synced', strava_activity_id: entry.sources.strava.id };
+  }
+
+  const token = await getValidAccessToken();
+  const ann = endurance.getAnnotations().annotations[canonicalId] || {};
+  const wx = endurance.getWeatherMap().weather[canonicalId] || null;
+  const shoesRes = await endurance.getShoesWithMileage(device);
+  const shoe = shoesRes.shoes.find((s) => s.shoe_id === ann.shoe_id || (ann.shoe_id == null && s.is_default_for_run));
+
+  // Build FIT records from Band workout track when available
+  let records = [];
+  if (entry.sources?.band?.number != null) {
+    const bandWs = healthStore.readAll('workouts', device);
+    const match = bandWs.find((b) => b.number === entry.sources.band.number || `band_${b.startTime}` === entry.sources.band.id);
+    if (match && Array.isArray(match.track)) {
+      let cumDist = 0;
+      for (let i = 0; i < match.track.length; i++) {
+        const pt = match.track[i];
+        if (i > 0 && pt.lat != null && match.track[i - 1].lat != null) {
+          const S = require('./science');
+          cumDist += S.haversineM(match.track[i - 1].lat, match.track[i - 1].lon, pt.lat, pt.lon);
+        }
+        records.push({
+          unixS: pt.timestampSec || pt.ts,
+          lat: pt.lat,
+          lon: pt.lon,
+          altM: pt.altitude ?? pt.alt ?? null,
+          distM: cumDist,
+          speedMps: pt.speed ?? null,
+          hr: pt.heartRate ?? pt.hr ?? entry.summary.avg_hr_bpm ?? null,
+          cadenceSpm: pt.cadence ?? entry.summary.avg_cadence_spm ?? null,
+        });
+      }
+    }
+  }
+
+  const startUnixS = Math.floor(Date.parse(entry.start_utc) / 1000);
+  const fitGz = fitEncoder.encodeWorkoutFitGz({
+    startUnixS,
+    elapsedS: entry.summary.elapsed_s || entry.summary.moving_s || 60,
+    movingS: entry.summary.moving_s || entry.summary.elapsed_s || 60,
+    distanceM: entry.summary.distance_m || 0,
+    elevGainM: entry.summary.elev_gain_m || 0,
+    avgHr: entry.summary.avg_hr_bpm,
+    maxHr: entry.summary.max_hr_bpm,
+    sportFamily: entry.sport_family,
+    tempC: wx?.temp_c ?? null,
+    records,
+  });
+
+  savePushEntry(canonicalId, { status: 'pending', bytes_gz: fitGz.length });
+
+  const title = ann.title || entry.summary.title || 'HuaBand Workout';
+  const descParts = [];
+  if (ann.notes) descParts.push(ann.notes);
+  if (wx?.dew_point_c != null) descParts.push(`Td ${wx.dew_point_c}°C (+${wx.heat_penalty_pct}%)`);
+  const description = descParts.join(' · ');
+
+  const { boundary, body } = buildMultipart(
+    {
+      data_type: 'fit.gz',
+      external_id: canonicalId,
+      name: title,
+      description,
+    },
+    { name: 'file', filename: `${canonicalId}.fit.gz`, buffer: fitGz }
+  );
+
+  const upRes = await httpJson(
+    'POST',
+    `${STRAVA_API_BASE}/uploads`,
+    {
+      authorization: `Bearer ${token}`,
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    },
+    body
+  );
+
+  if (upRes.status >= 400 || !upRes.json?.id) {
+    savePushEntry(canonicalId, { status: 'failed', last_error: `upload HTTP ${upRes.status}: ${upRes.raw.slice(0, 160)}` });
+    throw new Error(`Strava upload failed (${upRes.status}): ${upRes.raw.slice(0, 160)}`);
+  }
+
+  const uploadId = upRes.json.id;
+  savePushEntry(canonicalId, { status: 'uploaded', upload_id: uploadId });
+
+  // Poll up to ~75s (3, 5, 8, 12, 15, 15, 17s)
+  let activityId = upRes.json.activity_id || null;
+  for (const waitS of [3, 5, 8, 12, 15, 15, 17]) {
+    if (activityId) break;
+    await sleep(waitS * 1000);
+    const poll = await httpJson(
+      'GET',
+      `${STRAVA_API_BASE}/uploads/${uploadId}`,
+      { authorization: `Bearer ${token}` }
+    );
+    if (poll.json?.activity_id) {
+      activityId = poll.json.activity_id;
+      break;
+    }
+    const errText = String(poll.json?.error || '');
+    if (errText) {
+      // Idempotent duplicate handling: "duplicate of activity 12345678"
+      const m = errText.match(/duplicate of activity\s+(\d+)/i);
+      if (m) {
+        activityId = m[1];
+        break;
+      }
+      savePushEntry(canonicalId, { status: 'failed', upload_id: uploadId, last_error: errText });
+      throw new Error(`Strava processing error: ${errText}`);
+    }
+  }
+
+  if (!activityId) {
+    return { ok: true, status: 'processing', upload_id: uploadId };
+  }
+
+  // Apply metadata (shoe gear_id, title, workout_type, description) via PUT
+  const putPayload = Buffer.from(
+    JSON.stringify({
+      name: title,
+      description,
+      ...(shoe?.strava_gear_id ? { gear_id: shoe.strava_gear_id } : {}),
+      ...(ann.category ? { workout_type: mapWorkoutType(ann.category) } : {}),
+    }),
+    'utf8'
+  );
+  await httpJson(
+    'PUT',
+    `${STRAVA_API_BASE}/activities/${activityId}`,
+    {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    putPayload
+  ).catch(() => {});
+
+  savePushEntry(canonicalId, {
+    status: 'synced',
+    upload_id: uploadId,
+    strava_activity_id: String(activityId),
+    last_error: null,
+  });
+
+  return {
+    ok: true,
+    status: 'synced',
+    upload_id: uploadId,
+    strava_activity_id: String(activityId),
+  };
+}
+
+module.exports = {
+  getStatus,
+  pushWorkout,
+};

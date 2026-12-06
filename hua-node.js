@@ -30,6 +30,7 @@ const wfMaker = require('./watchface-maker.js');
 const strava = require('./strava-store.js');
 const science = require('./science.js');
 const endurance = require('./endurance-store.js');
+const stravaPusher = require('./strava-pusher.js');
 
 const PORT = Number(process.env.PORT || 8787);
 const NTRIP_URL = process.env.NTRIP_URL || '';       // e.g. http://user:pass@caster:2101/MOUNT
@@ -395,6 +396,22 @@ const server = http.createServer((req, res) => {
       return strava.getActivityDetail(id)
         .then((out) => out ? store.json(res, 200, out) : store.json(res, 404, { error: 'not found' }))
         .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/strava/status' && req.method === 'GET') {
+      return stravaPusher.getStatus()
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname.startsWith('/api/strava/push/') && req.method === 'POST') {
+      const cid = decodeURIComponent(u.pathname.slice('/api/strava/push/'.length));
+      const device = u.searchParams.get('device') || 'default';
+      return stravaPusher.pushWorkout(cid, device)
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, e.code === 'MISSING_WRITE_SCOPE' ? 403 : 500, {
+          ok: false,
+          error: e.message,
+          needs_write_scope: e.code === 'MISSING_WRITE_SCOPE',
+        }));
     }
     if (u.pathname === '/api/strava/sync' && req.method === 'POST') {
       return strava.triggerSync()
