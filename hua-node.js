@@ -31,6 +31,7 @@ const strava = require('./strava-store.js');
 const science = require('./science.js');
 const endurance = require('./endurance-store.js');
 const stravaPusher = require('./strava-pusher.js');
+const achievements = require('./achievements.js');
 
 const PORT = Number(process.env.PORT || 8787);
 const NTRIP_URL = process.env.NTRIP_URL || '';       // e.g. http://user:pass@caster:2101/MOUNT
@@ -315,6 +316,18 @@ const server = http.createServer((req, res) => {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
     const device = u.searchParams.get('device') || 'default';
 
+    if (u.pathname === '/api/analytics/overview' && req.method === 'GET') {
+      const range = u.searchParams.get('range') || '3M';
+      const sport = u.searchParams.get('sport') || 'run';
+      return achievements.getOverview({ range, sport, device })
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/analytics/achievements' && req.method === 'GET') {
+      return achievements.buildAchievements(device)
+        .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
     if (u.pathname === '/api/analytics/pmc' && req.method === 'GET') {
       const days = Number(u.searchParams.get('days') || 90);
       return endurance.getPmcResponse(days, device)
