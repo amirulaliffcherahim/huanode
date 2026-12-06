@@ -181,6 +181,10 @@ function saveAnnotation(body) {
     next.rpe = body.rpe == null ? null : S.clamp(Number(body.rpe), 1, 10);
   }
   if (body.fueling !== undefined) next.fueling = body.fueling;
+  if (body.soreness !== undefined) {
+    next.soreness = body.soreness == null ? null : S.clamp(Number(body.soreness), 1, 5);
+  }
+  if (body.pain_site !== undefined) next.pain_site = body.pain_site ? String(body.pain_site) : null;
   if (body.notes !== undefined) next.notes = String(body.notes || '').slice(0, 1000);
 
   store.annotations[id] = next;

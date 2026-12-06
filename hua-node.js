@@ -32,6 +32,7 @@ const science = require('./science.js');
 const endurance = require('./endurance-store.js');
 const stravaPusher = require('./strava-pusher.js');
 const achievements = require('./achievements.js');
+const risk = require('./risk.js');
 
 const PORT = Number(process.env.PORT || 8787);
 const NTRIP_URL = process.env.NTRIP_URL || '';       // e.g. http://user:pass@caster:2101/MOUNT
@@ -335,6 +336,43 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/api/analytics/achievements' && req.method === 'GET') {
       return achievements.buildAchievements(device)
         .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/analytics/risk' && req.method === 'GET') {
+      return endurance
+        .buildDailyRollup(device)
+        .then((rollup) => endurance.buildWorkoutIndex(device).then((idx) => ({ rollup, idx })))
+        .then(({ rollup, idx }) => {
+          const anns = endurance.getAnnotations().annotations;
+          const days = rollup.days.map((d) => {
+            const runs = [];
+            let race = false;
+            for (const wid of d.workout_ids || []) {
+              const w = idx.workouts[wid];
+              if (!w || w.sport_family !== 'run') continue;
+              if ((w.summary.distance_m || 0) > 0) runs.push(w.summary.distance_m);
+              if (anns[wid]?.is_race_effort) race = true;
+            }
+            return { ...d, run_distances_m: runs, is_race_effort: race };
+          });
+          const latestAnn = Object.values(anns)
+            .filter((a) => a.soreness != null || a.pain_site)
+            .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
+          const prof = endurance.getProfile();
+          return store.json(
+            res,
+            200,
+            risk.computeRisk(days, {
+              goal: prof.goals?.target_race_date
+                ? { date: prof.goals.target_race_date }
+                : null,
+              lt1_hr_bpm: prof.hr?.lt1_hr_bpm ?? null,
+              soreness: latestAnn?.soreness ?? null,
+              pain_site: latestAnn?.pain_site ?? null,
+              injury: null,
+            })
+          );
+        })
         .catch((e) => store.json(res, 500, { error: e.message }));
     }
     if (u.pathname === '/api/analytics/pmc' && req.method === 'GET') {
