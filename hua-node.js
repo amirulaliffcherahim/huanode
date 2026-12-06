@@ -243,6 +243,7 @@ const server = http.createServer((req, res) => {
             case '/api/health/totals': return store.json(res, 200, store.handleTotals(body));
             case '/api/health/workouts': return store.json(res, 200, store.handleWorkouts(body));
             case '/api/health/sleep_stages': return store.json(res, 200, store.handleSleepStages(body));
+            case '/api/health/hrv': return store.json(res, 200, store.handleHrv(body));
             default: return store.json(res, 404, { error: 'unknown endpoint' });
           }
         } catch (e) {
@@ -257,6 +258,7 @@ const server = http.createServer((req, res) => {
       case '/api/health/totals': return store.json(res, 200, store.handleTotalsGet(u.searchParams));
       case '/api/health/workouts': return store.json(res, 200, store.handleWorkoutsGet(u.searchParams));
       case '/api/health/sleep_stages': return store.json(res, 200, store.handleSleepStagesGet(u.searchParams));
+      case '/api/health/hrv': return store.json(res, 200, store.handleHrvGet(u.searchParams));
       case '/api/health/state': return store.json(res, 200, store.handleState(u.searchParams));
       case '/api/health/summary': return store.json(res, 200, store.handleSummary(u.searchParams));
       case '/api/health/analytics': return store.json(res, 200, analytics.handleAnalytics(u.searchParams));

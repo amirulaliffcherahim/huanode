@@ -118,4 +118,17 @@ test('Readiness requires >=2 flags for dial_back and handles null HRV cleanly', 
   assert(bad.readiness.multi_signal_flags.length >= 2);
 });
 
+test('Plews 7d ln(rMSSD) + CV% and 4-driver Readiness rebalance when HRV present', () => {
+  const hist = [3.8, 3.82, 3.79, 3.81, 3.80, 3.78, 3.50]; // sudden drop on day 7
+  const p = S.plewsHrvStatus(hist);
+  assert(p.ln_rmssd_7d != null && p.cv_7d_pct > 0);
+  const rdy = S.computeReadiness({
+    rhr: 51, rhrMean60: 52, rhrSd60: 2,
+    tstMin: 440, sri14d: 85, tsb: 2, monotony7d: 1.2, monotonyFlag: false,
+    lnRmssd: 3.50, lnRmssdMean60: 3.80, lnRmssdSd60: 0.10,
+  });
+  assert(rdy.readiness.drivers.hrv_component != null, '4th HRV driver active');
+  assert(rdy.readiness.multi_signal_flags.includes('suppressed_hrv_1sd'));
+});
+
 console.log(`ALL ${passed} SCIENCE TESTS PASSED!`);

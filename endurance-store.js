@@ -696,10 +696,17 @@ async function buildDailyRollup(device = 'default') {
     workoutsByDay.set(w.local_date, arr);
   }
 
-  // Group Band samples & sleep stages by local_date
+  // Group Band samples, sleep stages & HRV records by local_date
   const samples = healthStore.dedupeBy(healthStore.readAll('samples', device), (r) => r.ts);
   const totals = healthStore.dedupeBy(healthStore.readAll('totals', device), (r) => r.day);
   const stages = healthStore.dedupeBy(healthStore.readAll('sleep_stages', device), (r) => r.ts);
+  const hrvRows = healthStore.dedupeBy(healthStore.readAll('hrv', device), (r) => r.ts);
+  const hrvByDay = new Map();
+  for (const h of hrvRows) {
+    if (h.ln_rmssd != null && Number.isFinite(Number(h.ln_rmssd))) {
+      hrvByDay.set(localDateFromEpochS(h.ts), Number(h.ln_rmssd));
+    }
+  }
 
   const stepsByDay = new Map();
   const sampleHrsByDay = new Map();
@@ -843,9 +850,10 @@ async function buildDailyRollup(device = 'default') {
     profile.load.atl_days || 7
   );
 
-  // Second pass: assemble dense days with 182d/70d shape, 60d SWC RHR, 14d SRI, Readiness
+  // Second pass: assemble dense days with 182d/70d shape, 60d SWC RHR, 14d SRI, Plews HRV, Readiness
   const days = [];
   const rhrHistory = [];
+  const lnRmssdHistory = [];
 
   for (let i = 0; i < dayRecords.length; i++) {
     const r = dayRecords[i];
@@ -906,6 +914,12 @@ async function buildDailyRollup(device = 'default') {
       };
     }
 
+    const lnToday = hrvByDay.has(r.date) ? hrvByDay.get(r.date) : null;
+    if (lnToday != null) lnRmssdHistory.push(lnToday);
+    const hrvStat = lnToday != null
+      ? S.plewsHrvStatus(lnRmssdHistory)
+      : { ln_rmssd: null, ln_rmssd_7d: null, cv_7d_pct: null, mean_60d: null, sd_60d: null, swc_status: null };
+
     const rdy = S.computeReadiness({
       rhr: nocRhr,
       rhrMean60,
@@ -915,6 +929,9 @@ async function buildDailyRollup(device = 'default') {
       tsb: pmc.total_tsb,
       monotony7d: pmc.monotony_7d,
       monotonyFlag: pmc.monotony_flag,
+      lnRmssd: hrvStat.ln_rmssd,
+      lnRmssdMean60: hrvStat.mean_60d,
+      lnRmssdSd60: hrvStat.sd_60d,
     });
 
     days.push({
@@ -949,7 +966,12 @@ async function buildDailyRollup(device = 'default') {
         rhr_z_score: rdy.rhr_z_score,
         rhr_swc_status: rdy.rhr_swc_status,
         spo2_nocturnal_min_pct: spo2MinByDay.get(r.date) ?? null,
-        hrv: { ln_rmssd: null, ln_rmssd_7d: null, cv_7d_pct: null, swc_status: null },
+        hrv: {
+          ln_rmssd: hrvStat.ln_rmssd,
+          ln_rmssd_7d: hrvStat.ln_rmssd_7d,
+          cv_7d_pct: hrvStat.cv_7d_pct,
+          swc_status: hrvStat.swc_status,
+        },
         sleep: sleepObj,
       },
       readiness: rdy.readiness,

@@ -362,6 +362,34 @@ function handleSleepStagesGet(q) {
   return { device, count: all.length, stages: all };
 }
 
+function handleHrv(body) {
+  const device = body.device || 'default';
+  const rows = (Array.isArray(body.records) ? body.records : [body])
+    .filter((r) => r && Number(r.rmssd_ms || 0) > 0)
+    .map((r) => ({
+      ts: Number(r.ts || Math.floor(Date.now() / 1000)),
+      rmssd_ms: Number(r.rmssd_ms),
+      ln_rmssd: r.ln_rmssd != null ? Number(r.ln_rmssd) : Math.round(Math.log(Number(r.rmssd_ms)) * 1000) / 1000,
+      valid_beats: Number(r.valid_beats || 0),
+      avg_sqi: r.avg_sqi != null ? Number(r.avg_sqi) : null,
+    }));
+  const inserted = append('hrv', device, rows);
+  return { inserted };
+}
+
+function handleHrvGet(q) {
+  const device = q.get('device') || 'default';
+  const since = Number(q.get('since') || 0);
+  const limit = Math.min(Number(q.get('limit') || 180), 1000);
+  const all = dedupeBy(
+    readAll('hrv', device).filter((r) => r.ts >= since),
+    (r) => r.ts
+  )
+    .sort((a, b) => a.ts - b.ts)
+    .slice(-limit);
+  return { device, count: all.length, records: all };
+}
+
 function readBody(req, cb) {
   let data = '';
   let done = false;
@@ -402,11 +430,13 @@ module.exports = {
   handleTotals,
   handleWorkouts,
   handleSleepStages,
+  handleHrv,
   handleSamplesGet,
   handleSleepGet,
   handleTotalsGet,
   handleWorkoutsGet,
   handleSleepStagesGet,
+  handleHrvGet,
   handleState,
   handleSummary,
   readAll,

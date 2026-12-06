@@ -593,6 +593,39 @@ function sleepRegularityIndex(dayVectors) {
 }
 
 /**
+ * Plews et al. (2013/2014) 7-day rolling ln(rMSSD), CV%, and 60d SWC corridor status.
+ * `lnHistory` = recent valid daily ln(rMSSD) values (oldest -> newest, today last).
+ */
+function plewsHrvStatus(lnHistory) {
+  const vals = (lnHistory || []).filter((v) => v != null && Number.isFinite(v));
+  if (!vals.length) {
+    return { ln_rmssd: null, ln_rmssd_7d: null, cv_7d_pct: null, mean_60d: null, sd_60d: null, swc_status: null };
+  }
+  const latest = vals[vals.length - 1];
+  const win7 = vals.slice(-7);
+  const m7 = win7.length >= 3 ? mean(win7) : null;
+  const sd7 = win7.length >= 3 ? stddev(win7, m7) : null;
+  const cv7 = m7 && sd7 != null ? round((sd7 / m7) * 100, 1) : null;
+  const win60 = vals.slice(-60);
+  const m60 = win60.length >= 3 ? mean(win60) : null;
+  const sd60 = win60.length >= 5 ? stddev(win60, m60) : null;
+  let swc = null;
+  if (m7 != null && m60 != null) {
+    const s = Math.max(0.08, sd60 || 0.12);
+    const z = (m7 - m60) / s;
+    swc = z < -0.5 ? 'suppressed' : z > 0.5 ? 'elevated' : 'normal';
+  }
+  return {
+    ln_rmssd: round(latest, 3),
+    ln_rmssd_7d: round(m7, 3),
+    cv_7d_pct: cv7,
+    mean_60d: round(m60, 3),
+    sd_60d: round(sd60, 3),
+    swc_status: swc,
+  };
+}
+
+/**
  * Individualized SWC Readiness (0-100) + multi-signal fatigue flags.
  * Rebalances weights automatically when HRV is null vs populated (Phase 4 ready).
  */
@@ -726,5 +759,6 @@ module.exports = {
   scanBestEfforts,
   nocturnalRhr,
   sleepRegularityIndex,
+  plewsHrvStatus,
   computeReadiness,
 };
