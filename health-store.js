@@ -415,13 +415,26 @@ function readBody(req, cb) {
   req.on('error', finish);
 }
 
+const zlib = require('zlib');
+
 function json(res, code, obj) {
-  const body = JSON.stringify(obj);
+  const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+  const ae = String(res.req?.headers?.['accept-encoding'] || '');
+  if (raw.length > 1024 && ae.includes('gzip')) {
+    const gz = zlib.gzipSync(raw, { level: 6 });
+    res.writeHead(code, {
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': gz.length,
+      vary: 'Accept-Encoding',
+    });
+    return res.end(gz);
+  }
   res.writeHead(code, {
     'content-type': 'application/json',
-    'content-length': Buffer.byteLength(body),
+    'content-length': raw.length,
   });
-  res.end(body);
+  res.end(raw);
 }
 
 module.exports = {

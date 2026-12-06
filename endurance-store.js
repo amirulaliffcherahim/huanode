@@ -28,6 +28,15 @@ const ALLOWED_CATEGORIES = new Set([
 ]);
 const ALLOWED_ZONES = new Set(['E', 'M', 'T', 'I', 'R', null]);
 
+const RAM_TTL_MS = 60000;
+const _ramIndex = new Map();
+const _ramRollup = new Map();
+
+function invalidateRamCache() {
+  _ramIndex.clear();
+  _ramRollup.clear();
+}
+
 function ensureDirs() {
   for (const d of [META_DIR, DERIVED_DIR, DERIVED_WORKOUTS_DIR]) {
     if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
@@ -129,6 +138,7 @@ function patchProfile(patch) {
     goals: { ...cur.goals, ...(patch.goals || {}) },
   };
   writeJsonAtomic(path.join(META_DIR, 'athlete_profile.json'), next);
+  invalidateRamCache();
   return next;
 }
 
@@ -171,6 +181,7 @@ function saveAnnotation(body) {
 
   store.annotations[id] = next;
   writeJsonAtomic(path.join(META_DIR, 'workout_annotations.json'), store);
+  invalidateRamCache();
   return next;
 }
 
@@ -197,6 +208,7 @@ function saveWeatherForWorkout(canonicalId, w) {
     heat_penalty_pct: adj.heat_penalty_pct,
   };
   writeJsonAtomic(path.join(META_DIR, 'workout_weather.json'), map);
+  invalidateRamCache();
   return map.weather[canonicalId];
 }
 
@@ -220,6 +232,8 @@ function overlapRatio(aStart, aEnd, bStart, bEnd) {
 }
 
 async function buildWorkoutIndex(device = 'default') {
+  const hit = _ramIndex.get(device);
+  if (hit && Date.now() - hit.at < RAM_TTL_MS) return hit.data;
   const idxPath = path.join(DERIVED_DIR, 'workout_index.json');
   const existing = readJson(idxPath, {
     schema_version: S.SCHEMA_VERSION,
@@ -355,6 +369,7 @@ async function buildWorkoutIndex(device = 'default') {
     workouts,
   };
   writeJsonAtomic(idxPath, out);
+  _ramIndex.set(device, { at: Date.now(), data: out });
   return out;
 }
 
@@ -681,6 +696,8 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
 // ---------------------------------------------------------------------------
 
 async function buildDailyRollup(device = 'default') {
+  const hit = _ramRollup.get(device);
+  if (hit && Date.now() - hit.at < RAM_TTL_MS) return hit.data;
   const index = await buildWorkoutIndex(device);
   const profile = getProfile();
   const anns = getAnnotations().annotations;
@@ -1003,6 +1020,7 @@ async function buildDailyRollup(device = 'default') {
     days,
   };
   writeJsonAtomic(path.join(DERIVED_DIR, 'daily_rollup.json'), rollup);
+  _ramRollup.set(device, { at: Date.now(), data: rollup });
   return rollup;
 }
 
