@@ -29,6 +29,10 @@ All `/api/health/*`, `/api/sync/*`, `/api/workouts/*`, `/api/events`, `/api/stra
 | `GET` | `/api/strava/activities` | Paginated Strava activities (`limit`, `offset`, `sport`) |
 | `GET` | `/api/strava/activities/:id` | Activity detail, laps, best efforts, streams |
 | `POST` | `/api/strava/sync` | Trigger server-side Strava sync script |
+| `GET` | `/api/strava/status` | Token scopes, `scope_warnings`, push ledger, auto-push queue |
+| `GET` | `/api/strava/authorize-url` | Ready-to-open OAuth URL requesting `activity:write` |
+| `POST` | `/api/strava/push/:canonical_id` | Upload one workout as `.fit.gz` (manual) |
+| `GET` | `/api/strava/auto-push` | `enabled` + `max_age_days` |
 | `GET/POST` | `/api/sync/{pending,queue,ack,list}` | Queued band commands |
 | `GET/POST` | `/api/workouts/{plans,schedule}` & `/api/events` | Run plans, schedules, race events |
 | `GET/POST` | `/api/watchfaces` & `/api/watchfaces/create` | Watchface library |
@@ -55,6 +59,11 @@ STRAVA_PG_DB=strava
 STRAVA_PG_USER=postgres
 STRAVA_JSON=./strava-data.json
 STRAVA_SYNC_SCRIPT=
+
+# Optional: auto-upload band workouts to Strava after a sync (default off)
+STRAVA_AUTO_PUSH=0                 # 1 enables; requires the activity:write scope
+STRAVA_AUTO_PUSH_MAX_AGE_DAYS=7    # never backfill workouts older than this
+STRAVA_REDIRECT_URI=               # used by GET /api/strava/authorize-url
 ```
 
 ## Run

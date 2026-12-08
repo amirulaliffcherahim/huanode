@@ -243,7 +243,17 @@ const server = http.createServer((req, res) => {
             case '/api/health/samples': return store.json(res, 200, store.handleSamples(body));
             case '/api/health/sleep': return store.json(res, 200, store.handleSleep(body));
             case '/api/health/totals': return store.json(res, 200, store.handleTotals(body));
-            case '/api/health/workouts': return store.json(res, 200, store.handleWorkouts(body));
+            case '/api/health/workouts': {
+              const out = store.handleWorkouts(body);
+              // Fire-and-forget: the push runs on its own serialized queue so
+              // this response is never held open. Disabled unless
+              // STRAVA_AUTO_PUSH=1 (see strava-pusher.enqueueAutoPush).
+              stravaPusher
+                .enqueueAutoPush(out.accepted || [], body.device || 'default')
+                .then((r) => { out.strava_auto_push = r; })
+                .catch(() => {});
+              return store.json(res, 200, out);
+            }
             case '/api/health/sleep_stages': return store.json(res, 200, store.handleSleepStages(body));
             case '/api/health/hrv': return store.json(res, 200, store.handleHrv(body));
             default: return store.json(res, 404, { error: 'unknown endpoint' });
@@ -476,6 +486,29 @@ const server = http.createServer((req, res) => {
       return stravaPusher.getStatus()
         .then((out) => store.json(res, 200, out))
         .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/strava/authorize-url' && req.method === 'GET') {
+      const redirect = u.searchParams.get('redirect_uri') || undefined;
+      const url = stravaPusher.buildAuthorizeUrl(redirect);
+      const warnings = [];
+      if (!redirect && !process.env.STRAVA_REDIRECT_URI) {
+        warnings.push(
+          'STRAVA_REDIRECT_URI is unset, so redirect_uri is empty and Strava will reject this URL. ' +
+          'Pass ?redirect_uri=<the exact callback registered on your Strava app> or set the env var.'
+        );
+      }
+      return store.json(res, 200, {
+        url,
+        required_scope: 'read,profile:read_all,activity:read_all,activity:write',
+        warnings,
+        note: 'Open this URL, approve all four scopes, then exchange the code and replace the strava_tokens row.',
+      });
+    }
+    if (u.pathname === '/api/strava/auto-push' && req.method === 'GET') {
+      return store.json(res, 200, {
+        enabled: stravaPusher.autoPushEnabled(),
+        max_age_days: stravaPusher.autoPushMaxAgeDays(),
+      });
     }
     if (u.pathname.startsWith('/api/strava/push/') && req.method === 'POST') {
       const cid = decodeURIComponent(u.pathname.slice('/api/strava/push/'.length));

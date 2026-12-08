@@ -667,7 +667,7 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
     quality: {
       gps_points_raw: n,
       gps_outliers_removed: pts.filter((p) => p.v_mps === 0).length,
-      hr_coverage_pct: n ? S.round((cleanHrs.length / n) * 100, 1) : (avgHr != null ? 100 : 0),
+      hr_coverage_pct: n ? S.round((cleanHrs.length / n) * 100, 1) : 0,
       cadence_lock_s: cadLock.cadence_lock_s,
       cadence_lock_pct: cadLock.cadence_lock_pct,
       cadence_lock_windows_s: cadLock.windows,

@@ -81,6 +81,148 @@ function savePushEntry(canonicalId, patch) {
   return state.pushes[canonicalId];
 }
 
+// ── auto-push queue ───────────────────────────────────────────────────────
+// Default OFF. Syncing a workout must never surprise-upload it, and with an
+// empty ledger a naive trigger would backfill every run the band ever stored.
+function autoPushEnabled() {
+  return process.env.STRAVA_AUTO_PUSH === '1';
+}
+
+function autoPushMaxAgeDays() {
+  const n = Number(process.env.STRAVA_AUTO_PUSH_MAX_AGE_DAYS);
+  return Number.isFinite(n) && n > 0 ? n : 7;
+}
+
+const inFlight = new Set(); // canonical ids being pushed right now
+const autoQueue = []; // { cid, device }
+const autoLog = []; // recent outcomes, newest last (bounded)
+let draining = false;
+
+// Indirection so tests can hold a push open without touching the network.
+let pushRunner = (cid, device) => pushWorkout(cid, device);
+function _setPushRunner(fn) {
+  pushRunner = typeof fn === 'function' ? fn : ((c, d) => pushWorkout(c, d));
+}
+function _autoPushSnapshot() {
+  return { queued: autoQueue.map((q) => q.cid), inFlight: [...inFlight], log: [...autoLog] };
+}
+
+function recordAutoLog(cid, status, detail) {
+  autoLog.push({ cid, status, detail: detail || null, at: new Date().toISOString() });
+  if (autoLog.length > 50) autoLog.splice(0, autoLog.length - 50);
+}
+
+async function mapBandNumbersToCanonical(device) {
+  const endurance = require('./endurance-store');
+  const index = await endurance.buildWorkoutIndex(device);
+  const map = new Map();
+  for (const w of Object.values(index.workouts || {})) {
+    const n = w.sources?.band?.number;
+    if (n != null) map.set(Number(n), w.canonical_id);
+  }
+  return map;
+}
+
+async function drainAutoQueue() {
+  if (draining) return;
+  draining = true;
+  try {
+    while (autoQueue.length) {
+      const job = autoQueue.shift();
+      if (inFlight.has(job.cid)) continue;
+      inFlight.add(job.cid);
+      try {
+        const r = await pushRunner(job.cid, job.device);
+        recordAutoLog(job.cid, r.status || 'ok');
+      } catch (e) {
+        recordAutoLog(job.cid, 'failed', e.message);
+      } finally {
+        inFlight.delete(job.cid);
+      }
+    }
+  } finally {
+    draining = false;
+  }
+}
+
+/**
+ * Called after a workout ingest. Resolves immediately: the push runs on its own
+ * serialized loop, so POST /api/health/workouts is never held open.
+ */
+async function enqueueAutoPush(items, device = 'default') {
+  if (!autoPushEnabled()) return { enabled: false, queued: 0 };
+  if (!Array.isArray(items) || !items.length) return { enabled: true, queued: 0 };
+
+  const maxAgeS = autoPushMaxAgeDays() * 86400;
+  const nowS = Math.floor(Date.now() / 1000);
+  const pushes = readPushState().pushes || {};
+  const settled = new Set(['pending', 'uploaded', 'processing', 'synced', 'pushed']);
+
+  let byNumber;
+  try {
+    byNumber = await mapBandNumbersToCanonical(device);
+  } catch (_) {
+    return { enabled: true, queued: 0 };
+  }
+
+  const picked = [];
+  for (const it of items) {
+    if (!(Number(it.trackLen) > 0)) continue;
+    const start = Number(it.startTime) || 0;
+    if (!start || nowS - start > maxAgeS) continue;
+
+    const cid = byNumber.get(Number(it.number));
+    if (!cid) continue;
+    if (settled.has(pushes[cid]?.status)) continue;
+    if (inFlight.has(cid)) continue;
+    if (autoQueue.some((q) => q.cid === cid)) continue;
+    if (picked.some((q) => q.cid === cid)) continue;
+    picked.push({ cid, device });
+  }
+
+  if (!picked.length) return { enabled: true, queued: 0 };
+  autoQueue.push(...picked);
+  drainAutoQueue().catch(() => {});
+  return { enabled: true, queued: picked.length };
+}
+
+/** Test seam: clear queue + inFlight and read/clear the outcome log. */
+function _resetAutoPush() {
+  autoQueue.length = 0;
+  autoLog.length = 0;
+  inFlight.clear();
+  draining = false;
+}
+
+/**
+ * Exact URL to open to grant activity:write. Read-only scopes cannot upload,
+ * so all four are requested together with a forced consent screen.
+ */
+function buildAuthorizeUrl(redirectUri) {
+  const redirect = redirectUri || process.env.STRAVA_REDIRECT_URI || '';
+  const params = new URLSearchParams({
+    client_id: STRAVA_CLIENT_ID,
+    response_type: 'code',
+    redirect_uri: redirect,
+    approval_prompt: 'force',
+    scope: 'read,profile:read_all,activity:read_all,activity:write',
+  });
+  return `https://www.strava.com/oauth/authorize?${params.toString()}`;
+}
+
+/** Warnings for the OAuth callback: a read-only grant can never upload. */
+function scopeWarnings(scopeString) {
+  const granted = String(scopeString || '').split(/[,\s]+/).filter(Boolean);
+  const warnings = [];
+  if (!granted.includes('activity:write')) {
+    warnings.push('granted scope lacks activity:write — uploads will fail until re-authorized');
+  }
+  if (!granted.includes('activity:read_all')) {
+    warnings.push('granted scope lacks activity:read_all — history sync will be partial');
+  }
+  return warnings;
+}
+
 function httpJson(method, urlStr, headers, bodyBuf = null) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -162,9 +304,14 @@ async function getValidAccessToken() {
           throw new Error(`Strava token refresh failed (${res.status}): ${res.raw.slice(0, 160)}`);
         }
         const pool = getPool();
+        // Preserve scopes: Strava omits `scope` on refresh, and overwriting the
+        // column with undefined would silently strip activity:write.
+        const refreshedScope = typeof res.json.scope === 'string' && res.json.scope.trim()
+          ? res.json.scope
+          : row.scopes;
         await pool.query(
-          'UPDATE strava_tokens SET access_token=$1, refresh_token=$2, expires_at=to_timestamp($3), updated_at=now() WHERE athlete_id=$4',
-          [res.json.access_token, res.json.refresh_token, res.json.expires_at, row.athlete_id]
+          'UPDATE strava_tokens SET access_token=$1, refresh_token=$2, expires_at=to_timestamp($3), scopes=$4, updated_at=now() WHERE athlete_id=$5',
+          [res.json.access_token, res.json.refresh_token, res.json.expires_at, refreshedScope, row.athlete_id]
         );
         return res.json.access_token;
       } finally {
@@ -226,6 +373,17 @@ async function getStatus() {
     inbound_frozen: process.env.STRAVA_INBOUND_ENABLED === 'false',
     api_base: STRAVA_API_BASE,
     token: tokenInfo,
+    // There is no OAuth callback route on this server: re-auth is done by
+    // opening buildAuthorizeUrl() and pasting the code back manually, so the
+    // verification the callback would have done lives here instead.
+    scope_warnings: tokenInfo.configured ? scopeWarnings(tokenInfo.scopes) : ['no Strava token configured'],
+    auto_push: {
+      enabled: autoPushEnabled(),
+      max_age_days: autoPushMaxAgeDays(),
+      queued: autoQueue.length,
+      in_flight: [...inFlight],
+      recent: autoLog.slice(-10),
+    },
     counts: {
       synced: entries.filter(([, v]) => v.status === 'synced').length,
       pending: entries.filter(([, v]) => v.status === 'pending' || v.status === 'uploaded').length,
@@ -244,7 +402,7 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
   let records = [];
   if (entry.sources?.band?.number != null) {
     const match = healthStore.readWorkoutByNumber
-      ? healthStore.readWorkoutByNumber(entry.sources.band.number, device)
+      ? healthStore.readWorkoutByNumber(device, entry.sources.band.number)
       : healthStore.readAll('workouts', device).find((b) => b.number === entry.sources.band.number || `band_${b.startTime}` === entry.sources.band.id);
     if (match && Array.isArray(match.track)) {
       let cumDist = 0;
@@ -315,6 +473,18 @@ async function buildWorkoutFit(canonicalId, device = 'default') {
   return fitEncoder.encodeWorkoutFit(fitArgs);
 }
 
+/**
+ * Deterministic Strava external_id so the same run can never be uploaded twice
+ * under two ids. Shape: huaband-<device>-<workoutNumber>-<startTs>.
+ */
+function externalIdFor(canonicalId, entry, device) {
+  const band = entry?.sources?.band;
+  if (!band || band.number == null) return canonicalId;
+  const mac = String(device || 'default').replace(/[^0-9A-Za-z]+/g, '').toLowerCase();
+  const startS = Math.floor(Date.parse(entry.start_utc) / 1000) || 0;
+  return `huaband-${mac}-${band.number}-${startS}`;
+}
+
 async function pushWorkout(canonicalId, device = 'default') {
   const { entry, wx, fitArgs } = await buildWorkoutFitPayload(canonicalId, device);
 
@@ -341,7 +511,7 @@ async function pushWorkout(canonicalId, device = 'default') {
   const { boundary, body } = buildMultipart(
     {
       data_type: 'fit.gz',
-      external_id: canonicalId,
+      external_id: externalIdFor(canonicalId, entry, device),
       name: title,
       description,
     },
@@ -364,28 +534,32 @@ async function pushWorkout(canonicalId, device = 'default') {
   }
 
   const uploadId = upRes.json.id;
+  // Prefer the string form: Strava activity ids exceed 2^53 for newer uploads.
+  const uploadIdStr = upRes.json.id_str || String(uploadId);
   savePushEntry(canonicalId, { status: 'uploaded', upload_id: uploadId });
 
-  // Poll up to ~75s (3, 5, 8, 12, 15, 15, 17s)
-  let activityId = upRes.json.activity_id || null;
-  for (const waitS of [3, 5, 8, 12, 15, 15, 17]) {
+  // Poll up to ~75s (3, 5, 8, 12, 15, 25s), never faster than 1s.
+  let activityId = upRes.json.activity_id_str || upRes.json.activity_id || null;
+  for (const waitS of [3, 5, 8, 12, 15, 25]) {
     if (activityId) break;
-    await sleep(waitS * 1000);
+    await sleep(Math.max(1000, waitS * 1000));
     const poll = await httpJson(
       'GET',
-      `${STRAVA_API_BASE}/uploads/${uploadId}`,
+      `${STRAVA_API_BASE}/uploads/${uploadIdStr}`,
       { authorization: `Bearer ${token}` }
     );
-    if (poll.json?.activity_id) {
-      activityId = poll.json.activity_id;
+    const polledId = poll.json?.activity_id_str || poll.json?.activity_id;
+    if (polledId) {
+      activityId = polledId;
       break;
     }
     const errText = String(poll.json?.error || '');
     if (errText) {
-      // Idempotent duplicate handling: "duplicate of activity 12345678"
-      const m = errText.match(/duplicate of activity\s+(\d+)/i);
-      if (m) {
-        activityId = m[1];
+      // Strava rejects a re-upload with "duplicate of activity 12345678".
+      // That is a successful, idempotent outcome — record the id, do not retry.
+      const dupId = parseDuplicateActivityId(errText);
+      if (dupId) {
+        activityId = dupId;
         break;
       }
       savePushEntry(canonicalId, { status: 'failed', upload_id: uploadId, last_error: errText });
@@ -432,8 +606,26 @@ async function pushWorkout(canonicalId, device = 'default') {
   };
 }
 
+/** Strava reports a re-upload as "duplicate of activity <id>". */
+function parseDuplicateActivityId(errText) {
+  const m = String(errText || '').match(/duplicate of activity\s+(\d+)/i);
+  return m ? m[1] : null;
+}
+
 module.exports = {
   getStatus,
   pushWorkout,
   buildWorkoutFit,
+  enqueueAutoPush,
+  autoPushEnabled,
+  autoPushMaxAgeDays,
+  buildAuthorizeUrl,
+  scopeWarnings,
+  externalIdFor,
+  parseDuplicateActivityId,
+  _resetAutoPush,
+  _setPushRunner,
+  _autoPushSnapshot,
+  _savePushEntry: savePushEntry,
+  _readPushState: readPushState,
 };

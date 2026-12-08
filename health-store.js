@@ -108,7 +108,8 @@ function readAllProjected(kind, device, dropKeys = ['track']) {
       if (!rec) continue;
       for (const k of dropKeys) {
         if (k === 'track') {
-          rec.has_track = Array.isArray(rec.track) && rec.track.length > 5;
+          rec.track_len = Array.isArray(rec.track) ? rec.track.length : 0;
+          rec.has_track = rec.track_len > 5;
         }
         delete rec[k];
       }
@@ -124,6 +125,12 @@ function readWorkoutByNumber(device, number) {
   if (!fs.existsSync(f)) return null;
   const raw = fs.readFileSync(f, 'utf8');
   let start = 0;
+  // A workout is appended several times (trackless summary first, then one row
+  // per sync carrying the GPS track). Returning the first match returned the
+  // trackless row, which silently blanked every downstream series. Keep the row
+  // with the longest track.
+  let best = null;
+  let bestLen = -1;
   while (start < raw.length) {
     let end = raw.indexOf('\n', start);
     if (end < 0) end = raw.length;
@@ -132,10 +139,16 @@ function readWorkoutByNumber(device, number) {
     if (!t) continue;
     try {
       const rec = unseal(t);
-      if (rec && Number(rec.number) === Number(number)) return rec;
+      if (rec && Number(rec.number) === Number(number)) {
+        const len = Array.isArray(rec.track) ? rec.track.length : 0;
+        if (len >= bestLen) {
+          best = rec;
+          bestLen = len;
+        }
+      }
     } catch (_) {}
   }
-  return null;
+  return best;
 }
 
 function readJsonlForDevices(kind) {
@@ -407,8 +420,44 @@ function handleWorkouts(body) {
     recoveryTime: w.recoveryTime ?? null,
     track: Array.isArray(w.track) ? w.track : [],
   }));
-  const inserted = append('workouts', device, rows);
-  return { inserted };
+  // Deduplicate on write. The app re-uploads every summary on each sync, so
+  // without this the JSONL grew ~4x faster than the workouts it described.
+  // Identity is (number, startTime, trackLen): the band reuses workout numbers
+  // after a reset, so number alone is not unique. A row is accepted only when
+  // it is new, or when it carries a longer track than the stored copy
+  // (trackless summary -> GPS track arrives later).
+  const keyOf = (number, startTime) => `${number}|${startTime}`;
+  const best = new Map();
+  for (const rec of readAllProjected('workouts', device, ['track'])) {
+    const key = keyOf(rec.number || rec.startTime, rec.startTime);
+    const len = Number(rec.track_len || 0);
+    const prev = best.get(key);
+    if (!prev || len > prev.trackLen) best.set(key, { trackLen: len });
+  }
+
+  const accepted = [];
+  const acceptedKeys = new Map();
+  for (const r of rows) {
+    const key = keyOf(r.number, r.startTime);
+    const stored = acceptedKeys.get(key) || best.get(key);
+    const isNew = !stored;
+    const isUpgrade = stored && r.track.length > stored.trackLen;
+    if (!isNew && !isUpgrade) continue;
+
+    accepted.push(r);
+    acceptedKeys.set(key, { trackLen: r.track.length });
+  }
+
+  const inserted = append('workouts', device, accepted);
+  return {
+    inserted,
+    skipped: rows.length - accepted.length,
+    accepted: accepted.map((r) => ({
+      number: r.number,
+      startTime: r.startTime,
+      trackLen: r.track.length,
+    })),
+  };
 }
 
 function handleWorkoutsGet(q) {
