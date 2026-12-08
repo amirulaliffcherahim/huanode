@@ -110,6 +110,23 @@ function readAllProjected(kind, device, dropKeys = ['track']) {
         if (k === 'track') {
           rec.track_len = Array.isArray(rec.track) ? rec.track.length : 0;
           rec.has_track = rec.track_len > 5;
+          // Summarise per-point HR carried by a 17/0A-enriched track, so the
+          // index can report a real average without holding the track in RAM.
+          let hrSum = 0;
+          let hrN = 0;
+          if (Array.isArray(rec.track)) {
+            for (const p of rec.track) {
+              const h = Number(p && (p.hr != null ? p.hr : p.heartRate));
+              if (h > 30 && h < 220) {
+                hrSum += h;
+                hrN++;
+              }
+            }
+          }
+          if (hrN > 0) {
+            rec.hr_sum = hrSum;
+            rec.hr_n = hrN;
+          }
         }
         delete rec[k];
       }

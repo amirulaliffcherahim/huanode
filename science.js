@@ -17,7 +17,7 @@
 'use strict';
 
 const SCHEMA_VERSION = 1;
-const SCIENCE_VERSION = 3;
+const SCIENCE_VERSION = 4;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));

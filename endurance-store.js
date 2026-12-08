@@ -63,6 +63,18 @@ function localDateFromEpochS(epochS) {
   return new Date((epochS + TZ_OFFSET_S) * 1000).toISOString().slice(0, 10);
 }
 
+/**
+ * Per-run HR computed by analyzeRun (which can join the band's minute samples),
+ * so the daily rollup does not lose TRIMP for a run whose stored summary only
+ * carried a min/max pair. Returns null unless the cache is current.
+ */
+function cachedAnalyticsAvgHr(cid) {
+  const a = readJson(path.join(DERIVED_WORKOUTS_DIR, `${cid}.analytics.json`), null);
+  if (!a || a.science_version !== S.SCIENCE_VERSION) return null;
+  const v = a.summary && a.summary.avg_hr_bpm;
+  return v != null && Number(v) > 30 ? Number(v) : null;
+}
+
 function sportFamily(raw) {
   const s = String(raw || '').toLowerCase();
   if (s.includes('run') || s === '1' || s === '4' || s === '13') return 'run';
@@ -70,6 +82,49 @@ function sportFamily(raw) {
   if (s.includes('ride') || s.includes('cycl') || s.includes('bike') || s === '3' || s === '6') return 'ride';
   if (s.includes('strength') || s.includes('weight') || s.includes('gym') || s.includes('workout')) return 'strength';
   return 'other';
+}
+
+/**
+ * Minute-resolution HR from the band's own samples store, resampled onto a run
+ * timeline. The band records one HR reading per minute, so a point is only
+ * filled when a reading brackets it within `windowS`; nothing is extrapolated
+ * across a gap. This is what makes a band run's HR series readable when its
+ * 1 Hz track carries no per-point HR (GPU blob only stores ts/lat/lon).
+ */
+function minuteHrSeries(timeS, device, windowS = 180) {
+  if (!timeS.length) return null;
+  let rows;
+  try {
+    const from = timeS[0] - windowS;
+    const to = timeS[timeS.length - 1] + windowS;
+    rows = healthStore
+      .readAll('samples', device)
+      .filter((r) => r.ts >= from && r.ts <= to && Number(r.hr) > 30 && Number(r.hr) < 220)
+      .sort((a, b) => a.ts - b.ts);
+  } catch (_) {
+    return null;
+  }
+  if (rows.length < 2) return null;
+  const out = [];
+  let j = 0;
+  for (const t of timeS) {
+    while (j + 1 < rows.length && rows[j + 1].ts <= t) j++;
+    const a = rows[j];
+    const b = rows[Math.min(j + 1, rows.length - 1)];
+    const da = Math.abs(a.ts - t);
+    const db = Math.abs(b.ts - t);
+    if (b.ts !== a.ts && da <= windowS && db <= windowS) {
+      const w = (t - a.ts) / (b.ts - a.ts);
+      out.push(a.hr + (b.hr - a.hr) * S.clamp(w, 0, 1));
+    } else if (da <= windowS) {
+      out.push(a.hr);
+    } else if (db <= windowS) {
+      out.push(b.hr);
+    } else {
+      out.push(null);
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -356,22 +411,44 @@ async function buildWorkoutIndex(device = 'default') {
     // Tracks are stripped in the index; the summary still advertises whether
     // one exists (has_track flag is derived later from the raw record on demand).
     const hasTrack = b.has_track === true;
+    // 17/08 tag 0x0C is a [min, max] HR pair, not [avg, max]: the old parser
+    // surfaced its first byte as avgHeartRate, which is why a 6 km run reported
+    // "avg HR 102" while the band's own minute samples read 174-191 bpm.
+    // Legacy rows still carry that min in avgHeartRate, so accept both shapes.
+    const rawMinHr = b.minHeartRate != null ? b.minHeartRate : b.avgHeartRate;
+    const bandMinHr = rawMinHr != null && Number(rawMinHr) > 0 ? Number(rawMinHr) : null;
+    const pointHrN = Number(b.hr_n || 0);
+    const pointHrAvg = pointHrN > 0 ? Number(b.hr_sum) / pointHrN : null;
+    const bandAvgHr =
+      pointHrAvg != null
+        ? pointHrAvg
+        : b.minHeartRate != null && b.avgHeartRate != null
+          ? Number(b.avgHeartRate)
+          : null;
+    const steps = Number(b.stepCount || 0);
+    const derivedCadence =
+      steps > 0 && durS > 0 ? S.round(steps / (durS / 60), 1) : null;
     entry.sources.band = {
       id: bandId,
       number: b.number,
       has_gps: hasTrack,
-      has_hr: b.avgHeartRate != null,
-      has_cadence: false,
-      sample_hz: 1,
+      has_hr: bandAvgHr != null || bandMinHr != null,
+      has_cadence: derivedCadence != null,
+      sample_hz: pointHrN > 0 ? 1 : null,
+      hr_source: pointHrAvg != null ? 'track' : bandMinHr != null ? 'summary_minmax' : null,
     };
     if (hasTrack) entry.field_provenance.gps = 'band';
-    if (b.avgHeartRate != null) entry.field_provenance.hr = 'band';
+    if (bandAvgHr != null || bandMinHr != null) entry.field_provenance.hr = 'band';
     if (!entry.summary.title) entry.summary.title = b.typeName || fam;
     if (!entry.summary.distance_m && b.distance) entry.summary.distance_m = Math.round(b.distance);
     if (!entry.summary.moving_s) entry.summary.moving_s = durS;
     if (!entry.summary.elapsed_s) entry.summary.elapsed_s = durS;
-    if (b.avgHeartRate != null) entry.summary.avg_hr_bpm = b.avgHeartRate;
-    if (b.maxHeartRate != null) entry.summary.max_hr_bpm = b.maxHeartRate;
+    if (bandAvgHr != null) entry.summary.avg_hr_bpm = S.round(bandAvgHr, 1);
+    if (bandMinHr != null) entry.summary.min_hr_bpm = Math.round(bandMinHr);
+    if (b.maxHeartRate != null) entry.summary.max_hr_bpm = Math.round(Number(b.maxHeartRate));
+    if (entry.summary.avg_cadence_spm == null && derivedCadence != null) {
+      entry.summary.avg_cadence_spm = derivedCadence;
+    }
   }
 
   const out = {
@@ -474,6 +551,22 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
         latlng.push(lat != null && lon != null ? [lat, lon] : null);
         velArr.push(p.speed ?? null);
       }
+    }
+  }
+
+  // The band's GPS blob stores only ts/lat/lon, so a track-sourced HR array is
+  // all-null unless the 17/0A series was merged in at sync time. Fall back to
+  // the band's own minute samples so HR, TRIMP and zones are real instead of
+  // silently zero (that fallback is what made the 2026-12-08 run read 102 bpm
+  // average with no HR line at all).
+  let hrSource = null;
+  if (hrArr.some((v) => Number(v) > 30 && Number(v) < 220)) {
+    hrSource = entry.sources?.strava?.id ? 'strava' : 'band_track';
+  } else if (timeS.length >= 2) {
+    const joined = minuteHrSeries(timeS, device);
+    if (joined) {
+      hrArr = joined;
+      hrSource = 'band_minute_samples';
     }
   }
 
@@ -668,6 +761,7 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       gps_points_raw: n,
       gps_outliers_removed: pts.filter((p) => p.v_mps === 0).length,
       hr_coverage_pct: n ? S.round((cleanHrs.length / n) * 100, 1) : 0,
+      hr_source: hrSource,
       cadence_lock_s: cadLock.cadence_lock_s,
       cadence_lock_pct: cadLock.cadence_lock_pct,
       cadence_lock_windows_s: cadLock.windows,
@@ -863,7 +957,7 @@ async function buildDailyRollup(device = 'default') {
       const durS = w.summary.elapsed_s || w.summary.moving_s || 0;
       const movS = w.summary.moving_s || durS;
       const dist = w.summary.distance_m || 0;
-      const avgHr = w.summary.avg_hr_bpm;
+      const avgHr = w.summary.avg_hr_bpm ?? cachedAnalyticsAvgHr(w.canonical_id);
 
       const trimp = S.computeTrimp({
         avgHr,
