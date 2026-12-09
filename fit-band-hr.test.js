@@ -56,7 +56,7 @@ const T0 = 1796724603;
   for (let m = 0; m <= 10; m++) samples.push({ ts: T0 + m * 60, hr: 140 + m });
   hs.handleSamples({ device: DEVICE, samples });
 
-  const { fitArgs } = await pusher.buildWorkoutFitPayload(`w_${T0}_run`, DEVICE);
+  const { fitArgs } = await pusher.buildWorkoutFitPayload(`band_${T0}`, DEVICE);
   const hrs = fitArgs.records.map((r) => r.hr);
 
   assert.strictEqual(fitArgs.records.length, 600, 'one record per GPS point');

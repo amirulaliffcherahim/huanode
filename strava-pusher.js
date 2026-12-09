@@ -395,7 +395,18 @@ async function getStatus() {
 
 async function buildWorkoutFitPayload(canonicalId, device = 'default') {
   const index = await endurance.buildWorkoutIndex(device);
-  const entry = index.workouts[canonicalId];
+  let entry = index.workouts[canonicalId];
+  if (!entry) {
+    // Accept the same aliases analyzeRun does, so the app can ask for
+    // band_<startTime> without knowing the canonical index key.
+    const clean = String(canonicalId || '').replace(/^strava:/, '');
+    entry = Object.values(index.workouts).find(
+      (w) =>
+        w.sources?.band?.id === clean ||
+        w.sources?.strava?.id === clean ||
+        (w.merged_aliases || []).includes(canonicalId)
+    );
+  }
   if (!entry) throw new Error(`Workout not found: ${canonicalId}`);
 
   const wx = endurance.getWeatherMap().weather[canonicalId] || null;
