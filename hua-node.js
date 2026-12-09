@@ -484,6 +484,15 @@ const server = http.createServer((req, res) => {
         .then((out) => out ? store.json(res, 200, out) : store.json(res, 404, { error: 'not found' }))
         .catch((e) => store.json(res, 500, { error: e.message }));
     }
+    if (u.pathname === '/api/strava/watch' && req.method === 'GET') {
+      const watchState = require('./strava-watch')._readState();
+      return store.json(res, 200, {
+        ...watchState,
+        telegram: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID),
+        interval_min: Number(process.env.STRAVA_WATCH_INTERVAL_MIN || 0),
+        auto_push: process.env.STRAVA_AUTO_PUSH === '1',
+      });
+    }
     if (u.pathname === '/api/strava/status' && req.method === 'GET') {
       return stravaPusher.getStatus()
         .then((out) => store.json(res, 200, out))
@@ -720,6 +729,10 @@ try {
   log('reseal skipped:', e.message);
 }
 
+const STRAVA_WATCH_MIN = Number(process.env.STRAVA_WATCH_INTERVAL_MIN || 0);
+if (STRAVA_WATCH_MIN > 0) {
+  require('./strava-watch').start({ intervalMs: STRAVA_WATCH_MIN * 60000 });
+}
 server.listen(PORT, () => {
   log(`hua-node listening on :${PORT}`);
   log(`  AGNSS_RINEX=${RINEX_MODE} (base ${RINEX_BASE}, max ${RINEX_MAX_BYTES} B)`);

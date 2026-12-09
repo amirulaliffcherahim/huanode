@@ -33,6 +33,7 @@ All `/api/health/*`, `/api/sync/*`, `/api/workouts/*`, `/api/events`, `/api/stra
 | `GET` | `/api/strava/authorize-url` | Ready-to-open OAuth URL requesting `activity:write` |
 | `POST` | `/api/strava/push/:canonical_id` | Upload one workout as `.fit.gz` (manual) |
 | `GET` | `/api/strava/auto-push` | `enabled` + `max_age_days` |
+| `GET` | `/api/strava/watch` | Last watchdog pass: needs-auth reason, last alert, Telegram wired, interval |
 | `GET/POST` | `/api/sync/{pending,queue,ack,list}` | Queued band commands |
 | `GET/POST` | `/api/workouts/{plans,schedule}` & `/api/events` | Run plans, schedules, race events |
 | `GET/POST` | `/api/watchfaces` & `/api/watchfaces/create` | Watchface library |
@@ -64,6 +65,11 @@ STRAVA_SYNC_SCRIPT=
 STRAVA_AUTO_PUSH=0                 # 1 enables; requires the activity:write scope
 STRAVA_AUTO_PUSH_MAX_AGE_DAYS=7    # never backfill workouts older than this
 STRAVA_REDIRECT_URI=               # used by GET /api/strava/authorize-url
+
+# Watchdog: retries failed pushes and pings Telegram when the grant needs a human
+STRAVA_WATCH_INTERVAL_MIN=0        # >0 starts the in-process watchdog (e.g. 30)
+TELEGRAM_BOT_TOKEN=                # optional; alerts fall back to the log
+TELEGRAM_CHAT_ID=                  # optional
 ```
 
 ## Run
