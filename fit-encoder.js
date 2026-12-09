@@ -174,6 +174,7 @@ function encodeWorkoutFit(workout) {
       [2, 2, T_UINT16],   // altitude = (m + 500) * 5
       [5, 4, T_UINT32],   // distance = m * 100
       [6, 2, T_UINT16],   // speed = m/s * 1000
+      [73, 4, T_UINT32],  // enhanced_speed = m/s * 1000 (profile 21)
       [3, 1, T_UINT8],    // heart_rate (bpm)
       [4, 1, T_UINT8],    // cadence (HALF-cadence cycles/min for running!)
       [13, 1, T_SINT8],   // temperature (°C)
@@ -192,7 +193,7 @@ function encodeWorkoutFit(workout) {
         const raw = Number(r.cadenceSpm);
         cad = sport === 1 ? Math.round(raw > 115 ? raw / 2 : raw) : Math.round(raw);
       }
-      w.write(2, [ts, lat, lon, alt, dist, spd, hr, cad, tempInt]);
+      w.write(2, [ts, lat, lon, alt, dist, spd, spd, hr, cad, tempInt]);
     }
   }
 

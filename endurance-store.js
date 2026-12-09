@@ -444,6 +444,12 @@ async function buildWorkoutIndex(device = 'default') {
     if (!entry.summary.moving_s) entry.summary.moving_s = durS;
     if (!entry.summary.elapsed_s) entry.summary.elapsed_s = durS;
     if (bandAvgHr != null) entry.summary.avg_hr_bpm = S.round(bandAvgHr, 1);
+    // Earlier builds wrote the min HR into avg_hr_bpm. A persisted index keeps
+    // that key forever, so drop it when no real average exists and Strava did
+    // not supply one (a merged Strava entry keeps its own average).
+    if (bandAvgHr == null && !entry.sources?.strava && entry.summary.avg_hr_bpm != null) {
+      delete entry.summary.avg_hr_bpm;
+    }
     if (bandMinHr != null) entry.summary.min_hr_bpm = Math.round(bandMinHr);
     if (b.maxHeartRate != null) entry.summary.max_hr_bpm = Math.round(Number(b.maxHeartRate));
     if (entry.summary.avg_cadence_spm == null && derivedCadence != null) {
@@ -1297,4 +1303,5 @@ module.exports = {
   getPmcResponse,
   getShoesWithMileage,
   fetchOpenMeteoHour,
+  minuteHrSeries,
 };

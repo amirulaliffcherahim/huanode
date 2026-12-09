@@ -293,7 +293,8 @@ const server = http.createServer((req, res) => {
   // ---------- sync command queue + run plans/schedules + events ----------
   if (u.pathname.startsWith('/api/sync/') ||
       (u.pathname.startsWith('/api/workouts/') &&
-       u.pathname !== '/api/workouts/annotate') ||
+       u.pathname !== '/api/workouts/annotate' &&
+       !u.pathname.startsWith('/api/workouts/fit/')) ||
       u.pathname === '/api/events') {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
     if (req.method === 'POST') {
@@ -325,6 +326,7 @@ const server = http.createServer((req, res) => {
 
   // ---------- Endurance Science Engine v1 (PMC, Run Deep-Dive, Paces, Profile, Shoes) ----------
   if (u.pathname.startsWith('/api/analytics/') ||
+      u.pathname.startsWith('/api/workouts/fit/') ||
       u.pathname === '/api/workouts/annotate' ||
       u.pathname === '/api/profile' ||
       u.pathname === '/api/shoes') {

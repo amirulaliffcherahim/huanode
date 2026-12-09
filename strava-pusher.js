@@ -405,22 +405,35 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
       ? healthStore.readWorkoutByNumber(device, entry.sources.band.number)
       : healthStore.readAll('workouts', device).find((b) => b.number === entry.sources.band.number || `band_${b.startTime}` === entry.sources.band.id);
     if (match && Array.isArray(match.track)) {
-      let cumDist = 0;
       const S = require('./science');
-      for (let i = 0; i < match.track.length; i++) {
-        const pt = match.track[i];
-        if (i > 0 && pt.lat != null && match.track[i - 1].lat != null) {
-          cumDist += S.haversineM(match.track[i - 1].lat, match.track[i - 1].lon, pt.lat, pt.lon);
+      const track = match.track;
+      const times = track.map((pt) => Number(pt.timestampSec || pt.ts));
+      // The 2C blob carries ts/lat/lon only. Stamping the session average on
+      // every record makes Strava read a flat HR line as measured data, so join
+      // the band's own minute samples exactly the way analyzeRun does.
+      const hasTrackHr = track.some((pt) => Number(pt.heartRate ?? pt.hr) > 0);
+      const joinedHr = hasTrackHr ? null : endurance.minuteHrSeries(times, device);
+      let cumDist = 0;
+      let prevCum = 0;
+      for (let i = 0; i < track.length; i++) {
+        const pt = track[i];
+        if (i > 0 && pt.lat != null && track[i - 1].lat != null) {
+          cumDist += S.haversineM(track[i - 1].lat, track[i - 1].lon, pt.lat, pt.lon);
         }
+        const dt = i > 0 ? Math.max(1, times[i] - times[i - 1]) : 0;
+        const dd = cumDist - prevCum;
+        prevCum = cumDist;
         records.push({
-          unixS: pt.timestampSec || pt.ts,
+          unixS: times[i],
           lat: pt.lat,
           lon: pt.lon,
           altM: pt.altitude ?? pt.alt ?? null,
           distM: cumDist,
-          speedMps: pt.speed ?? null,
-          hr: pt.heartRate ?? pt.hr ?? entry.summary.avg_hr_bpm ?? null,
-          cadenceSpm: pt.cadence ?? entry.summary.avg_cadence_spm ?? null,
+          // No speed field in the blob: derive it from the 1 Hz distance delta
+          // so the record carries a real enhanced_speed instead of null.
+          speedMps: dd > 0 && dt > 0 ? dd / dt : null,
+          hr: pt.heartRate ?? pt.hr ?? (joinedHr ? joinedHr[i] : null),
+          cadenceSpm: pt.cadence ?? null,
         });
       }
     }
@@ -450,6 +463,14 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
   }
 
   const startUnixS = Math.floor(Date.parse(entry.start_utc) / 1000);
+  const lastDistM = records.length ? records[records.length - 1].distM : 0;
+  const hrVals = records.map((r) => r.hr).filter((v) => Number(v) > 0);
+  const derivedAvgHr = hrVals.length
+    ? hrVals.reduce((a, b) => a + b, 0) / hrVals.length
+    : null;
+  const derivedMaxHr = hrVals.length
+    ? hrVals.reduce((a, b) => (b > a ? b : a), 0)
+    : null;
   return {
     entry,
     wx,
@@ -457,10 +478,12 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
       startUnixS,
       elapsedS: entry.summary.elapsed_s || entry.summary.moving_s || 60,
       movingS: entry.summary.moving_s || entry.summary.elapsed_s || 60,
-      distanceM: entry.summary.distance_m || 0,
+      distanceM: entry.summary.distance_m || lastDistM || 0,
       elevGainM: entry.summary.elev_gain_m || 0,
-      avgHr: entry.summary.avg_hr_bpm,
-      maxHr: entry.summary.max_hr_bpm,
+      // Prefer the series actually being written over the stored summary, so
+      // the session header can never disagree with the records Strava receives.
+      avgHr: derivedAvgHr ?? entry.summary.avg_hr_bpm,
+      maxHr: derivedMaxHr ?? entry.summary.max_hr_bpm,
       sportFamily: entry.sport_family,
       tempC: wx?.temp_c ?? null,
       records,
@@ -616,6 +639,7 @@ module.exports = {
   getStatus,
   pushWorkout,
   buildWorkoutFit,
+  buildWorkoutFitPayload,
   enqueueAutoPush,
   autoPushEnabled,
   autoPushMaxAgeDays,
