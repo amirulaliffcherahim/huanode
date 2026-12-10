@@ -41,10 +41,44 @@ function writeState(obj, p = STATE_PATH) {
   } catch (_) {}
 }
 
-function postTelegram(text) {
+/**
+ * Chat id: env first, else the first chat that ever messaged the bot
+ * (bot.getUpdates), cached so the alert path never depends on a manual env
+ * edit. Set TELEGRAM_CHAT_ID to pin a specific chat.
+ */
+function resolveChatId() {
+  const envId = process.env.TELEGRAM_CHAT_ID;
+  if (envId) return Promise.resolve(String(envId));
+  const cachePath = path.join(DATA_DIR, "meta", "strava_telegram.json");
+  const cached = readState(cachePath);
+  if (cached && cached.chatId) return Promise.resolve(String(cached.chatId));
   return new Promise((resolve) => {
     const token = process.env.TELEGRAM_BOT_TOKEN;
-    const chatId = process.env.TELEGRAM_CHAT_ID;
+    if (!token) return resolve(null);
+    https
+      .get(`https://api.telegram.org/bot${token}/getUpdates`, { timeout: 8000 }, (res) => {
+        let s = "";
+        res.on("data", (d) => (s += d));
+        res.on("end", () => {
+          try {
+            const j = JSON.parse(s);
+            const msgs = (j.result || []).map((u) => u.message || u.edited_message || u.channel_post).filter(Boolean);
+            const last = msgs[msgs.length - 1];
+            if (!last || !last.chat) return resolve(null);
+            writeState({ chatId: last.chat.id, at: new Date().toISOString() }, cachePath);
+            resolve(String(last.chat.id));
+          } catch (_) {
+            resolve(null);
+          }
+        });
+      })
+      .on("error", () => resolve(null));
+  });
+}
+function postTelegram(text) {
+  return new Promise(async (resolve) => {
+    const token = process.env.TELEGRAM_BOT_TOKEN;
+    const chatId = await resolveChatId();
     if (!token || !chatId) return resolve({ sent: false, reason: 'telegram_not_configured' });
     const body = JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: false });
     const req = https.request(
@@ -181,7 +215,7 @@ function start({ intervalMs = 30 * 60000 } = {}) {
   return timer;
 }
 
-module.exports = { runOnce, postTelegram, start, STATE_PATH, _readState: readState };
+module.exports = { runOnce, postTelegram, resolveChatId, start, STATE_PATH, _readState: readState };
 
 if (require.main === module) {
   runOnce()

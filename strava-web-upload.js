@@ -46,6 +46,24 @@ function loadPlaywright() {
   );
 }
 
+/**
+ * Validates and stores a Strava session cookie (mode 0600).
+ * Returns { ok, path } or { ok:false, reason }; never throws on bad input.
+ */
+function writeSessionCookie(value, file) {
+  const target = file || process.env.STRAVA_COOKIE_FILE || path.join(os.homedir(), ".strava-cookie");
+  const v = String(value || "").trim().replace(/^"|"$/g, "").replace(/^'|'$/g, "");
+  if (!/^[A-Za-z0-9_-]{16,120}$/.test(v)) {
+    return { ok: false, reason: "cookie must be 16-120 url-safe characters" };
+  }
+  try {
+    fs.writeFileSync(target, v, { mode: 0o600 });
+    fs.chmodSync(target, 0o600);
+    return { ok: true, path: target, bytes: v.length };
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  }
+}
 async function main() {
   const fitPath = process.argv[2];
   if (!fitPath || !fs.existsSync(fitPath)) {
@@ -235,4 +253,6 @@ async function main() {
   }
 }
 
-main();
+module.exports = { writeSessionCookie };
+
+if (require.main === module) main();

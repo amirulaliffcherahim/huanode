@@ -32,6 +32,7 @@ const strava = require('./strava-store.js');
 const science = require('./science.js');
 const endurance = require('./endurance-store.js');
 const stravaPusher = require('./strava-pusher.js');
+const fitQueue = require('./fit-upload-queue.js');
 const achievements = require('./achievements.js');
 const risk = require('./risk.js');
 
@@ -248,6 +249,17 @@ const server = http.createServer((req, res) => {
               // Fire-and-forget: the push runs on its own serialized queue so
               // this response is never held open. Disabled unless
               // STRAVA_AUTO_PUSH=1 (see strava-pusher.enqueueAutoPush).
+              // Sync -> build .fit -> upload with the cached browser session -> delete
+              // the staged file. Fire and forget; the queue is serial.
+              if (fitQueue.enabled()) {
+                const dev = body.device || 'default';
+                const q = fitQueue.enqueue(out.accepted || [], dev);
+                if (q.queued > 0) {
+                  fitQueue
+                    .drain({ alert: require('./strava-watch').postTelegram, buildFit: (cid) => stravaPusher.buildWorkoutFit(cid, dev) })
+                    .catch(() => {});
+                }
+              }
               stravaPusher
                 .enqueueAutoPush(out.accepted || [], body.device || 'default')
                 .then((r) => { out.strava_auto_push = r; })
@@ -483,6 +495,37 @@ const server = http.createServer((req, res) => {
       return strava.getActivityDetail(id)
         .then((out) => out ? store.json(res, 200, out) : store.json(res, 404, { error: 'not found' }))
         .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/strava/session' && req.method === 'POST') {
+      return store.readBody(req, (err, body) => {
+        if (err) return store.json(res, 400, { error: err.message });
+        const raw = body && (body.cookie || body.session);
+        if (!raw) return store.json(res, 400, { error: 'cookie required' });
+        const w = require('./strava-web-upload').writeSessionCookie(raw);
+        if (!w.ok) return store.json(res, 400, w);
+        log('strava session cookie updated (' + w.bytes + ' chars)');
+        return store.json(res, 200, {
+          ok: true,
+          path: w.path,
+          note: 'Next sync (or POST /api/strava/fit-queue) uploads with it.',
+        });
+      });
+    }
+    if (u.pathname === '/api/strava/fit-queue' && req.method === 'GET') {
+      return store.json(res, 200, fitQueue.snapshot());
+    }
+    if (u.pathname === '/api/strava/fit-queue' && req.method === 'POST') {
+      return store.readBody(req, (err, body) => {
+        if (err) return store.json(res, 400, { error: err.message });
+        const cids = (body && (body.cids || (body.cid ? [body.cid] : []))) || [];
+        if (!cids.length) return store.json(res, 400, { error: 'cid or cids required' });
+        const dev = (body && body.device) || 'D8:CC:98:E7:18:77';
+        const queued = fitQueue.enqueue(cids.map((cid) => ({ cid, device: dev })), dev, { maxAgeDays: 0 });
+        fitQueue
+          .drain({ alert: require('./strava-watch').postTelegram, buildFit: (cid) => stravaPusher.buildWorkoutFit(cid, dev) })
+          .then((r) => store.json(res, 200, { queued, result: r }))
+          .catch((e) => store.json(res, 500, { error: e.message }));
+      });
     }
     if (u.pathname === '/api/strava/watch' && req.method === 'GET') {
       const watchState = require('./strava-watch')._readState();
