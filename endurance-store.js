@@ -900,21 +900,40 @@ async function buildDailyRollup(device = 'default') {
     }
   }
 
+  // A night is a contiguous run of stage minutes; the calendar date of its
+  // LAST minute (the wake-up morning, local time) names it. Grouping by the
+  // date of each minute split every night at midnight and merged two nights
+  // into one bucket (2026-12-07 showed 329 minutes built from the 12-06 night).
+  const NIGHT_GAP_S = 90 * 60;
+  const sortedStages = [...stages].sort((a, b) => a.ts - b.ts);
   const sleepByDay = new Map();
   const sleepVecByDay = new Map();
-  for (const st of stages) {
-    const d = localDateFromEpochS(st.ts);
+  const nights = [];
+  for (const st of sortedStages) {
+    const last = nights[nights.length - 1];
+    if (last && st.ts - last.endTs <= NIGHT_GAP_S) {
+      last.endTs = st.ts;
+      last.rows.push(st);
+    } else {
+      nights.push({ startTs: st.ts, endTs: st.ts, rows: [st] });
+    }
+  }
+  const STAGE_BY_STATUS = { 1: 'light', 2: 'rem', 3: 'deep', 4: 'awake', 5: 'light' };
+  for (const night of nights) {
+    const d = localDateFromEpochS(night.endTs + 60);
     const rec = sleepByDay.get(d) || { deep: 0, light: 0, rem: 0, awake: 0 };
-    if (st.name === 'deep') rec.deep++;
-    else if (st.name === 'light') rec.light++;
-    else if (st.name === 'rem') rec.rem++;
-    else if (st.name === 'awake') rec.awake++;
+    for (const st of night.rows) {
+      const name = STAGE_BY_STATUS[Number(st.status)] || st.name;
+      if (name === "deep") rec.deep++;
+      else if (name === "light") rec.light++;
+      else if (name === "rem") rec.rem++;
+      else if (name === "awake") rec.awake++;
+      const vec = sleepVecByDay.get(d) || new Uint8Array(1440);
+      const minOfDay = Math.floor((((st.ts + TZ_OFFSET_S) % 86400) + 86400) % 86400 / 60);
+      vec[minOfDay] = name === "awake" ? 0 : 1;
+      sleepVecByDay.set(d, vec);
+    }
     sleepByDay.set(d, rec);
-
-    const vec = sleepVecByDay.get(d) || new Uint8Array(1440);
-    const minOfDay = Math.floor(((st.ts + TZ_OFFSET_S) % 86400 + 86400) % 86400 / 60);
-    vec[minOfDay] = st.name === 'awake' ? 0 : 1;
-    sleepVecByDay.set(d, vec);
   }
 
   // Determine dense date range (up to 365 days ending today MYT)

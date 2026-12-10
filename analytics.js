@@ -36,7 +36,7 @@ function handleAnalytics(q) {
   const totals = store.dedupeBy(store.readAll('totals', device), (r) => r.day);
   const stages = store
     .dedupeBy(
-      store.readAll('sleep_stages', device).filter((r) => r.ts >= cutoff7),
+      store.readAll('sleep_stages', device).filter((r) => r.ts >= cutoffRange),
       (r) => r.ts
     )
     .sort((a, b) => a.ts - b.ts);
@@ -122,17 +122,52 @@ function handleAnalytics(q) {
   const avgSteps7d = d7.length ? Math.round(avg(d7.map((d) => d.steps)) || 0) : 0;
   const avgSteps28d = daily.length ? Math.round(avg(daily.map((d) => d.steps)) || 0) : 0;
 
-  // Sleep summary (last 7d)
-  const sleepCounts = { deep: 0, light: 0, rem: 0, awake: 0 };
+  // Sleep history: group contiguous stage minutes into nights (gap > 90 min),
+  // named by wake-up morning (UTC+8). Resolve stage from raw status byte when
+  // present so older rows written with the shifted table self-heal.
+  const STAGE_BY_STATUS = { 1: 'light', 2: 'rem', 3: 'deep', 4: 'awake', 5: 'light' };
+  const TZ_OFFSET_S = 8 * 3600;
+  const NIGHT_GAP_S = 90 * 60;
+  const rawNights = [];
   for (const st of stages) {
-    if (st.name === 'deep') sleepCounts.deep++;
-    else if (st.name === 'light') sleepCounts.light++;
-    else if (st.name === 'rem') sleepCounts.rem++;
-    else if (st.name === 'awake') sleepCounts.awake++;
+    const last = rawNights[rawNights.length - 1];
+    if (last && st.ts - last.endTs <= NIGHT_GAP_S) {
+      last.endTs = st.ts;
+      last.rows.push(st);
+    } else {
+      rawNights.push({ startTs: st.ts, endTs: st.ts, rows: [st] });
+    }
   }
-  const totalSleepMin = sleepCounts.deep + sleepCounts.light + sleepCounts.rem;
-  const totalInBedMin = totalSleepMin + sleepCounts.awake;
-  const sleepEfficiency = totalInBedMin > 0 ? Math.round((totalSleepMin / totalInBedMin) * 100) : null;
+  const sleepNights = rawNights.map((n) => {
+    const c = { deep: 0, light: 0, rem: 0, awake: 0 };
+    for (const st of n.rows) {
+      const name = STAGE_BY_STATUS[Number(st.status)] || st.name;
+      if (name === 'deep') c.deep++;
+      else if (name === 'light') c.light++;
+      else if (name === 'rem') c.rem++;
+      else if (name === 'awake') c.awake++;
+    }
+    const asleep = c.deep + c.light + c.rem;
+    const tib = asleep + c.awake;
+    return {
+      date: new Date((n.endTs + 60 + TZ_OFFSET_S) * 1000).toISOString().slice(0, 10),
+      startTs: n.startTs,
+      endTs: n.endTs,
+      ...c,
+      asleep,
+      efficiency: tib > 0 ? Math.round((asleep / tib) * 100) : null,
+    };
+  });
+  const latestNight = sleepNights.length ? sleepNights[sleepNights.length - 1] : null;
+  const recentNights7 = sleepNights.filter((n) => n.endTs >= cutoff7);
+  const sleepCounts = latestNight
+    ? { deep: latestNight.deep, light: latestNight.light, rem: latestNight.rem, awake: latestNight.awake }
+    : { deep: 0, light: 0, rem: 0, awake: 0 };
+  const totalSleepMin = latestNight ? latestNight.asleep : 0;
+  const sleepMinutes7dAvg = recentNights7.length
+    ? Math.round(recentNights7.reduce((s, n) => s + n.asleep, 0) / recentNights7.length)
+    : totalSleepMin;
+  const sleepEfficiency = latestNight ? latestNight.efficiency : null;
 
   // Workouts 7d vs 28d
   const w7 = workouts.filter((w) => w.startTime >= cutoff7);
@@ -332,13 +367,14 @@ function handleAnalytics(q) {
       hrMax7d: hrVals7.length ? Math.max(...hrVals7) : null,
       spo2Avg7d: spo2Avg7,
       spo2Min7d: spo2Min7,
-      sleepMinutes7d: totalSleepMin,
+      sleepMinutes7d: sleepMinutes7dAvg,
       sleepEfficiency,
       workoutCount7d: w7.length,
       workoutDist7d: w7.reduce((a, w) => a + (w.distance || 0), 0),
       acwr,
     },
     sleepBreakdown: sleepCounts,
+    sleepNights,
     physiology: {
       vo2Max,
       hrMax,
