@@ -107,26 +107,96 @@ async function main() {
     }
 
     await fileInputs.first().setInputFiles(fitPath);
-    await page.waitForTimeout(6000);
+
+    // Observed behaviours on /upload/select: the page may navigate straight to
+    // the new activity, keep "Save & View" disabled while it parses, or answer
+    // with a duplicate notice. Poll for whichever happens instead of assuming
+    // one flow (the old code assumed a visible Save and mislabelled both real
+    // outcomes).
+    const bodyText = async () =>
+      ((await page.locator('body').innerText().catch(() => '')) || '').replace(/\s+/g, ' ');
+    const saveBtn = page
+      .locator('button.save-and-view, button:has-text("Save & View"), button:has-text("Save")')
+      .first();
+
+    let state = 'polling';
+    for (let i = 0; i < 45; i++) {
+      await page.waitForTimeout(2000);
+      const m = page.url().match(/\/activities\/(\d+)/);
+      if (m) {
+        out.activityId = m[1];
+        state = 'saved';
+        break;
+      }
+      if (/\bduplicate of\b/i.test(await bodyText())) {
+        state = 'duplicate';
+        break;
+      }
+      if (await saveBtn.count()) {
+        const disabled = await saveBtn.isDisabled().catch(() => true);
+        const visible = await saveBtn.isVisible().catch(() => false);
+        if (visible && !disabled) {
+          state = 'ready';
+          break;
+        }
+      }
+    }
+
+    out.state = state;
+    out.preview = (await bodyText()).slice(0, 500);
     out.screenshots.push(await shot(page, '2-preview'));
 
-    // Strava renames the confirm button between builds; accept any Save*.
-    const save = page
-      .locator(
-        'button:has-text("Save"), a:has-text("Save"), [role="button"]:has-text("Save")'
-      )
-      .first();
-    let hasSave = false;
-    try {
-      await save.waitFor({ state: 'visible', timeout: 45000 });
-      hasSave = true;
-    } catch (_) {}
+    // Strava also auto-creates the activity the moment the file parses, so a
+    // still-disabled Save button is not a failure. Confirm against the training
+    // log by the date Strava echoed back in the preview.
+    if (state === 'polling') {
+      const m = String(out.preview).match(
+        new RegExp('([0-9]{1,2})/([0-9]{1,2})/([0-9]{2,4})[ ]+[0-9.]+[ ]*km')
+      );
+      if (m) {
+        const stamp = `${m[1]}/${m[2]}/${m[3]}`;
+        try {
+          const logPage = await context.newPage();
+          await logPage.goto('https://www.strava.com/athlete/training', {
+            waitUntil: 'domcontentloaded',
+            timeout: 45000,
+          });
+          for (let i = 0; i < 12; i++) {
+            await logPage.waitForTimeout(2500);
+            const hit = await logPage.evaluate((needle) => {
+              for (const a of document.querySelectorAll('a[href*="/activities/"]')) {
+                const tr = a.closest('tr');
+                const text = ((tr ? tr.innerText : a.innerText) || '').replace(/[ \t]+/g, ' ');
+                if (text.includes(needle)) {
+                  const id = (a.getAttribute('href') || '').match(/activities[/]([0-9]+)/);
+                  if (id) return { id: id[1], text: text.slice(0, 90) };
+                }
+              }
+              return null;
+            }, stamp);
+            if (hit) {
+              out.activityId = hit.id;
+              out.state = 'saved';
+              out.row = hit.text;
+              state = 'saved';
+              break;
+            }
+          }
+          await logPage.close();
+        } catch (_) {}
+      }
+    }
 
-    const bodyText = (await page.locator('body').innerText().catch(() => '')) || '';
-    out.preview = bodyText.replace(/\s+/g, ' ').slice(0, 500);
-    if (!hasSave) {
-      out.reason = /duplicate/i.test(bodyText) ? 'duplicate' : 'no_save_button';
-      out.screenshots.push(await shot(page, '3-no-save'));
+    if (state === 'saved') {
+      out.ok = true;
+      out.saved = true;
+      out.url = page.url();
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    if (state === 'duplicate' || state === 'polling') {
+      out.reason = state === 'duplicate' ? 'duplicate' : 'no_save_button';
+      out.screenshots.push(await shot(page, `3-${out.reason}`));
       console.log(JSON.stringify(out, null, 2));
       process.exit(3);
     }
@@ -138,14 +208,21 @@ async function main() {
       return;
     }
 
-    await save.click();
-    await page.waitForTimeout(9000);
+    await saveBtn.click({ timeout: 20000 }).catch(() => {});
+    for (let i = 0; i < 20 && !out.activityId; i++) {
+      await page.waitForTimeout(1500);
+      const m = page.url().match(/\/activities\/(\d+)/);
+      if (m) out.activityId = m[1];
+      if (!out.activityId && /\bduplicate of\b/i.test(await bodyText())) {
+        out.reason = 'duplicate';
+        break;
+      }
+    }
     out.url = page.url();
-    out.saved = !/\/upload/.test(page.url());
-    out.reason = out.saved ? null : 'stayed_on_upload';
+    out.saved = Boolean(out.activityId);
+    if (!out.reason) out.reason = out.saved ? null : 'stayed_on_upload';
     out.screenshots.push(await shot(page, '4-after-save'));
-    const after = (await page.locator('body').innerText().catch(() => '')) || '';
-    out.after = after.replace(/\s+/g, ' ').slice(0, 400);
+    out.after = (await bodyText()).slice(0, 400);
     out.ok = out.saved;
     console.log(JSON.stringify(out, null, 2));
     process.exit(out.ok ? 0 : 4);
