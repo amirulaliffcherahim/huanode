@@ -522,6 +522,8 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
   let latlng = [];
   let velArr = [];
   const formPts = [];
+  // Per-point running dynamics, aligned with timeS (null when absent).
+  const gait = { stride: [], gct: [], vert: [], fore: [], mid: [], back: [] };
 
   if (entry.sources.strava?.id) {
     const det = await stravaStore.getActivityDetail(entry.sources.strava.id);
@@ -557,6 +559,12 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
         cadArr.push(p.cadence ?? null);
         latlng.push(lat != null && lon != null ? [lat, lon] : null);
         velArr.push(p.speed ?? null);
+        gait.stride.push(p.stride_mm ?? null);
+        gait.gct.push(p.gct_ms ?? null);
+        gait.vert.push(p.vert_osc ?? null);
+        gait.fore.push(p.fore_pct ?? null);
+        gait.mid.push(p.mid_pct ?? null);
+        gait.back.push(p.back_pct ?? null);
         // 17/0A running dynamics, when the band reported them.
         if (
           p.cadence != null ||
@@ -632,6 +640,13 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       hr_bpm: hr,
       alt_m: elev.smoothed_alt[i] != null ? S.round(elev.smoothed_alt[i], 1) : null,
       cadence_spm: cadArr[i] != null ? Math.round(cadArr[i] < 115 ? cadArr[i] * 2 : cadArr[i]) : null,
+      // Running dynamics carried by 17/0A (null when the band omitted them).
+      stride_mm: gait.stride[i] ?? null,
+      gct_ms: gait.gct[i] ?? null,
+      vert_osc_mm: gait.vert[i] ?? null,
+      fore_pct: gait.fore[i] ?? null,
+      mid_pct: gait.mid[i] ?? null,
+      back_pct: gait.back[i] ?? null,
       hr_suspect: susp,
     });
     dtSeries.push(dt);
@@ -740,6 +755,12 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       hr_bpm: p.hr_bpm,
       alt_m: p.alt_m,
       cadence_spm: p.cadence_spm,
+      stride_mm: p.stride_mm ?? null,
+      gct_ms: p.gct_ms ?? null,
+      vert_osc_mm: p.vert_osc_mm ?? null,
+      fore_pct: p.fore_pct ?? null,
+      mid_pct: p.mid_pct ?? null,
+      back_pct: p.back_pct ?? null,
       hr_suspect: p.hr_suspect,
     });
     if (latlng[idx] && Array.isArray(latlng[idx]) && latlng[idx].length >= 2) {

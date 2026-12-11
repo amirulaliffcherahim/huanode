@@ -529,9 +529,14 @@ async function getTopRecords(device = 'default') {
       const speedKmh = distKm / (e.elapsed_s / 3600);
       buckets[e.label].push({
         canonical_id: w.canonical_id,
-        strava_id: w.sources?.strava?.id || null,
+        // Records derive from our own runs; Strava is no longer a source.
+        strava_id: null,
+        source: w.sources?.band ? 'band' : w.sources?.strava ? 'strava' : 'unknown',
         title: w.summary.title || 'Run',
         date: w.local_date,
+        run_distance_m: Math.round(w.summary.distance_m || 0),
+        run_distance_km: S.round((w.summary.distance_m || 0) / 1000, 2),
+        inside_longer_run: Math.round(w.summary.distance_m || 0) > e.distance_m + 250,
         distance_m: e.distance_m,
         elapsed_s: e.elapsed_s,
         pace_sec_per_km: S.round(paceSec, 1),
