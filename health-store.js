@@ -126,6 +126,20 @@ function readAllProjected(kind, device, dropKeys = ['track']) {
           if (hrN > 0) {
             rec.hr_sum = hrSum;
             rec.hr_n = hrN;
+          // Richness: points carrying ANY per-point stream, so a later sync
+          // that adds cadence/stride/speed beats the same-length row.
+          let richN = 0;
+          if (Array.isArray(rec.track)) {
+            for (const pt of rec.track) {
+              richN +=
+                (Number(pt && (pt.hr ?? pt.heartRate)) > 0 ? 1 : 0) +
+                (Number(pt && pt.cadence) > 0 ? 1 : 0) +
+                (Number(pt && pt.stride_mm) > 0 ? 1 : 0) +
+                (Number(pt && pt.gct_ms) > 0 ? 1 : 0) +
+                (Number(pt && (pt.spd ?? pt.speed)) > 0 ? 1 : 0);
+            }
+          }
+          rec.rich_n = richN;
           }
         }
         delete rec[k];
@@ -448,8 +462,15 @@ function handleWorkouts(body) {
   for (const rec of readAllProjected('workouts', device, ['track'])) {
     const key = keyOf(rec.number || rec.startTime, rec.startTime);
     const len = Number(rec.track_len || 0);
+    const rich = Number(rec.rich_n || 0);
     const prev = best.get(key);
-    if (!prev || len > prev.trackLen) best.set(key, { trackLen: len });
+    if (!prev || len > prev.trackLen || rich > (prev.richN || 0)) {
+      best.set(key, {
+        trackLen: Math.max(len, prev ? prev.trackLen : 0),
+        richN: Math.max(rich, prev ? prev.richN || 0 : 0),
+      });
+    }
+
   }
 
   const accepted = [];
@@ -457,12 +478,28 @@ function handleWorkouts(body) {
   for (const r of rows) {
     const key = keyOf(r.number, r.startTime);
     const stored = acceptedKeys.get(key) || best.get(key);
+    const rich = Array.isArray(r.track)
+      ? r.track.reduce(
+          (acc, pt) =>
+            acc +
+            (Number(pt && (pt.hr ?? pt.heartRate)) > 0 ? 1 : 0) +
+            (Number(pt && pt.cadence) > 0 ? 1 : 0) +
+            (Number(pt && pt.stride_mm) > 0 ? 1 : 0) +
+            (Number(pt && pt.gct_ms) > 0 ? 1 : 0) +
+            (Number(pt && (pt.spd ?? pt.speed)) > 0 ? 1 : 0),
+          0
+        )
+      : 0;
     const isNew = !stored;
-    const isUpgrade = stored && r.track.length > stored.trackLen;
+    const isUpgrade = stored &&
+      (r.track.length > stored.trackLen || rich > (stored.richN || 0));
     if (!isNew && !isUpgrade) continue;
 
     accepted.push(r);
-    acceptedKeys.set(key, { trackLen: r.track.length });
+    acceptedKeys.set(key, {
+      trackLen: Math.max(r.track.length, stored ? stored.trackLen : 0),
+      richN: Math.max(rich, stored ? stored.richN || 0 : 0),
+    });
   }
 
   const inserted = append('workouts', device, accepted);

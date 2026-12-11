@@ -491,6 +491,25 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
   const ann = getAnnotations().annotations[cid] || null;
   const weather = getWeatherMap().weather[cid] || null;
 
+  // Track signature: length alone is not enough, the app re-uploads the same
+  // track with extra streams (cadence/stride/speed) after a protocol fix.
+  let trackSig = null;
+  const bandNo = entry.sources?.band?.number;
+  if (bandNo != null) {
+    const t = healthStore.readWorkoutByNumber(device, bandNo)?.track;
+    if (Array.isArray(t) && t.length) {
+      let nCad = 0, nStride = 0, nGct = 0, nSpd = 0;
+      for (const pt of t) {
+        if (Number(pt.cadence) > 0) nCad++;
+        if (Number(pt.stride_mm) > 0) nStride++;
+        if (Number(pt.gct_ms) > 0) nGct++;
+        if (Number(pt.spd ?? pt.speed) > 0) nSpd++;
+      }
+      trackSig = `${t.length}:${t[0]?.ts ?? 0}:${t[t.length - 1]?.ts ?? 0}:` +
+        `${nCad}:${nStride}:${nGct}:${nSpd}`;
+    }
+  }
+
   const fp = crypto
     .createHash('sha256')
     .update(
@@ -500,6 +519,7 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
         ann,
         weather,
         profAt: profile.updated_at,
+        trackSig,
       })
     )
     .digest('hex')
