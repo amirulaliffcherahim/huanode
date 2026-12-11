@@ -546,13 +546,16 @@ function computePmcSeries(dailyLoads, ctlDays = 42, atlDays = 7) {
 
   for (let i = 0; i < dailyLoads.length; i++) {
     const d = dailyLoads[i];
-    const runTsb = runCtl - runAtl;
-    const totTsb = totCtl - totAtl;
 
     runCtl = runCtl + (d.run_load - runCtl) / ctlDays;
     runAtl = runAtl + (d.run_load - runAtl) / atlDays;
     totCtl = totCtl + (d.total_load - totCtl) / ctlDays;
     totAtl = totAtl + (d.total_load - totAtl) / atlDays;
+
+    // TSB is computed AFTER the update so the three numbers on screen agree
+    // (previously TSB described yesterday while CTL/ATL described today).
+    const runTsb = runCtl - runAtl;
+    const totTsb = totCtl - totAtl;
 
     // 7-day rolling Monotony & Strain (guard sigma < 1.0, cap Monotony at 5.0)
     const win = [];

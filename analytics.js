@@ -18,6 +18,10 @@ function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
 
+const TZ_OFFSET_S = 8 * 3600;
+const localDay = (ts) =>
+  new Date((Number(ts) + TZ_OFFSET_S) * 1000).toISOString().slice(0, 10);
+
 function handleAnalytics(q) {
   const device = q.get('device') || 'default';
   const days = clamp(Number(q.get('days') || 30), 7, 90);
@@ -50,7 +54,7 @@ function handleAnalytics(q) {
   // Per-day rollup
   const byDay = new Map();
   for (const s of samples) {
-    const day = new Date(s.ts * 1000).toISOString().slice(0, 10);
+    const day = localDay(s.ts);
     let d = byDay.get(day);
     if (!d) {
       d = {
@@ -65,7 +69,7 @@ function handleAnalytics(q) {
       byDay.set(day, d);
     }
     d.steps += s.steps || 0;
-    d.calories += s.calories || 0;
+    d.calories += s.calories || 0; // raw: minute samples are milli-kcal
     d.distance += s.distance || 0;
     if (s.hr > 0) d.hrs.push(s.hr);
     if (s.rhr > 0) d.rhrs.push(s.rhr);
@@ -76,13 +80,14 @@ function handleAnalytics(q) {
     const d = byDay.get(t.day);
     if (d && t.steps > d.steps) {
       d.steps = t.steps;
-      d.calories = Math.max(d.calories, t.calories || 0);
+      d.totalsKcal = Math.max(d.totalsKcal || 0, t.calories || 0);
       d.distance = Math.max(d.distance, t.distance || 0);
     } else if (!d && t.day) {
       byDay.set(t.day, {
         day: t.day,
         steps: t.steps || 0,
-        calories: t.calories || 0,
+        calories: 0,
+        totalsKcal: t.calories || 0,
         distance: t.distance || 0,
         hrs: [],
         rhrs: [],
@@ -95,7 +100,8 @@ function handleAnalytics(q) {
     .map((d) => ({
       day: d.day,
       steps: d.steps,
-      calories: d.calories,
+      // Totals rows are already kcal; sample rows are milli-kcal.
+      calories: d.totalsKcal ?? Math.round((d.calories || 0) / 1000),
       distance: d.distance,
       hrAvg: d.hrs.length ? Math.round(avg(d.hrs)) : null,
       hrMin: d.hrs.length ? Math.min(...d.hrs) : null,
@@ -117,7 +123,7 @@ function handleAnalytics(q) {
   const spo2Min7 = spo2Vals7.length ? Math.min(...spo2Vals7) : null;
   const hrVals7 = s7.filter((s) => s.hr > 0).map((s) => s.hr);
 
-  const dayCut7 = new Date(cutoff7 * 1000).toISOString().slice(0, 10);
+  const dayCut7 = localDay(cutoff7);
   const d7 = daily.filter((d) => d.day >= dayCut7);
   const avgSteps7d = d7.length ? Math.round(avg(d7.map((d) => d.steps)) || 0) : 0;
   const avgSteps28d = daily.length ? Math.round(avg(daily.map((d) => d.steps)) || 0) : 0;
@@ -175,9 +181,22 @@ function handleAnalytics(q) {
   const load28WeeklyAvg = workouts.length
     ? Math.round(workouts.reduce((sum, w) => sum + (w.workoutLoad || Math.round((w.duration || 0) / 60)), 0) / 4)
     : 0;
-  const acwr = load28WeeklyAvg > 0 ? Math.round((load7 / load28WeeklyAvg) * 100) / 100 : null;
-  const tsb = Math.round((load28WeeklyAvg - load7) * 10) / 10;
-  const formLabel = tsb > 10 ? 'Fresh' : tsb >= -10 ? 'Optimal' : 'Fatigued';
+  // ACWR needs a real chronic window. With one or two runs it produced values
+  // like 4.0, which then drove a -10 "training load" readiness penalty - a
+  // number with no meaning. Require >=21 days of history and >=4 workouts.
+  const firstWorkoutS = workouts.reduce(
+    (m, w) => (m === 0 || w.startTime < m ? w.startTime : m),
+    0
+  );
+  const historyDays = firstWorkoutS ? (nowSec - firstWorkoutS) / 86400 : 0;
+  const enoughHistory = historyDays >= 21 && workouts.length >= 4;
+  const acwr = enoughHistory && load28WeeklyAvg > 0
+    ? Math.round((load7 / load28WeeklyAvg) * 100) / 100
+    : null;
+  const tsb = enoughHistory
+    ? Math.round((load28WeeklyAvg - load7) * 10) / 10
+    : null;
+  const formLabel = tsb == null ? 'Building baseline' : tsb > 10 ? 'Fresh' : tsb >= -10 ? 'Optimal' : 'Fatigued';
 
   // ---------- Physiological Math: Karvonen HR Zones + Uth VO2 Max ----------
   const allHrs = samples.filter((s) => s.hr > 35 && s.hr < 230).map((s) => s.hr);
