@@ -227,7 +227,9 @@ function handleAnalytics(q) {
   };
   const pred5k = predictSec(5000);
   const pred10k = predictSec(10000);
+  const pred15k = predictSec(15000);
   const predHalf = predictSec(21097);
+  const predMarathon = predictSec(42195);
 
   // ---------- Upcoming Events ----------
   const eventsRaw = store.dedupeBy(store.readAll('events', device), (e) => e.id);
@@ -390,7 +392,9 @@ function handleAnalytics(q) {
       pace5kSec: pred5k,
       t5k: fmtTime(pred5k),
       t10k: fmtTime(pred10k),
+      t15k: fmtTime(pred15k),
       tHalf: fmtTime(predHalf),
+      tMarathon: fmtTime(predMarathon),
     },
     events,
     daily,

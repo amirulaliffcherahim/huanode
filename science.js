@@ -36,7 +36,7 @@
 'use strict';
 
 const SCHEMA_VERSION = 1;
-const SCIENCE_VERSION = 4;
+const SCIENCE_VERSION = 5;
 
 /**
  * Machine-readable provenance for every derived metric the UI shows.

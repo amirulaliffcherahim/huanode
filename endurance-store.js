@@ -840,15 +840,15 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
     efficiency: S.runningEfficiency({
       ghapMps: avgGhapMps,
       avgHr: avgHr,
-      hrMax,
-      rhr: rhrFallback,
+      hrMax: profile.hr.hr_max_bpm || 195,
+      rhr: profile.hr.rhr_fallback_bpm || 54,
       vo2maxEstimate:
         entry.sport_family === 'run' && avgGhapMps > 0 && avgHr != null
           ? (S.effectiveVo2max(
               avgGhapMps,
               avgHr,
-              hrMax,
-              rhrFallback,
+              profile.hr.hr_max_bpm || 195,
+              profile.hr.rhr_fallback_bpm || 54,
               profile.vdot.correction_factor_k || 1.0
             ) || {}).calibrated ?? null
           : null,
