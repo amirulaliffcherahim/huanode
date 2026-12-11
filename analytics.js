@@ -421,4 +421,163 @@ function handleAnalytics(q) {
   };
 }
 
-module.exports = { handleAnalytics };
+/**
+ * Ready-to-render metric series so the app never aggregates numbers itself.
+ *
+ * period: today (hourly), 7d / 30d / all (daily).
+ * metric: hr | spo2 | steps.
+ *
+ * Returns buckets for the range charts (min/avg/max) and a totals block
+ * (min/avg/max/total/avgPerDay/best/goalHits/activeDays). Everything is
+ * computed here from the stored band rows + totals, with local (UTC+8) days.
+ */
+function handleMetricSeries(q) {
+  const device = q.get('device') || 'default';
+  const metric = (q.get('metric') || 'hr').toLowerCase();
+  const period = (q.get('period') || '7d').toLowerCase();
+  if (!['hr', 'spo2', 'steps'].includes(metric)) {
+    return { error: 'metric must be hr|spo2|steps' };
+  }
+
+  const samples = store.dedupeBy(store.readAll('samples', device), (r) => r.ts);
+  const today = localDay(Math.floor(Date.now() / 1000));
+
+  const pick = (s) => {
+    if (metric === 'hr') return s.hr > 30 && s.hr < 230 ? s.hr : null;
+    if (metric === 'spo2') return s.spo2 > 70 && s.spo2 <= 100 ? s.spo2 : null;
+    return s.steps >= 0 ? s.steps : null; // steps are additive, not averaged
+  };
+
+  // ---- today: hourly buckets ------------------------------------------------
+  if (period === 'today') {
+    const buckets = [];
+    const byHour = new Map();
+    for (const s of samples) {
+      if (localDay(s.ts) !== today) continue;
+      const h = new Date((s.ts + TZ_OFFSET_S) * 1000).getUTCHours();
+      const v = pick(s);
+      if (v == null) continue;
+      const b = byHour.get(h) || { vals: [], sum: 0 };
+      b.vals.push(v);
+      b.sum += v;
+      byHour.set(h, b);
+    }
+    for (let h = 0; h < 24; h++) {
+      const b = byHour.get(h);
+      const label = `${String(h).padStart(2, '0')}h`;
+      if (!b) {
+        buckets.push({ label, detail: label, min: 0, avg: 0, max: 0, value: 0 });
+        continue;
+      }
+      const avg = metric === 'steps' ? b.sum : Math.round(avg(b.vals));
+      buckets.push({
+        label,
+        detail: label,
+        min: metric === 'steps' ? b.sum : Math.round(Math.min(...b.vals)),
+        avg: Math.round(avg),
+        max: metric === 'steps' ? b.sum : Math.round(Math.max(...b.vals)),
+        value: metric === 'steps' ? b.sum : Math.round(avg),
+      });
+    }
+    const vals = [...byHour.values()];
+    const flat = vals.flatMap((v) => v.vals);
+    const total = metric === 'steps' ? vals.reduce((a, v) => a + v.sum, 0) : flat.length;
+    return {
+      device,
+      metric,
+      period,
+      day: today,
+      buckets,
+      totals: {
+        min: flat.length ? Math.round(Math.min(...flat)) : null,
+        avg: metric === 'steps' ? null : flat.length ? Math.round(avg(flat)) : null,
+        max: flat.length ? Math.round(Math.max(...flat)) : null,
+        total,
+        count: flat.length,
+        avg_per_day: null,
+        best: metric === 'steps' ? Math.max(...buckets.map((b) => b.value), 0) : null,
+        goal_hits: null,
+        active_days: null,
+      },
+    };
+  }
+
+  // ---- daily buckets from the same rollup the dashboard uses ---------------
+  const daysBack = period === '7d' ? 7 : period === '30d' ? 30 : 36500;
+  const cutoff = Math.floor(Date.now() / 1000) - daysBack * 86400;
+  const daily = new Map();
+  for (const s of samples) {
+    if (s.ts < cutoff) continue;
+    const d = localDay(s.ts);
+    const v = pick(s);
+    if (v == null) continue;
+    const row = daily.get(d) || { vals: [], sum: 0 };
+    row.vals.push(v);
+    row.sum += v;
+    daily.set(d, row);
+  }
+  const totalsRows = store.dedupeBy(store.readAll('totals', device), (r) => r.day);
+  for (const t of totalsRows) {
+    if (t.day < localDay(cutoff)) continue;
+    if (metric === 'steps') {
+      const row = daily.get(t.day) || { vals: [], sum: 0 };
+      row.sum = Math.max(row.sum, t.steps || 0);
+      daily.set(t.day, row);
+    } else if (metric === 'hr' && !daily.has(t.day)) {
+      daily.set(t.day, { vals: [], sum: 0 });
+    }
+  }
+
+  const keys = [...daily.keys()].sort();
+  const buckets = keys.map((d) => {
+    const row = daily.get(d);
+    const label = d.slice(5);
+    if (metric === 'steps') {
+      return { label, detail: d, min: row.sum, avg: row.sum, max: row.sum, value: row.sum };
+    }
+    const vals = row.vals;
+    return {
+      label,
+      detail: d,
+      min: vals.length ? Math.round(Math.min(...vals)) : 0,
+      avg: vals.length ? Math.round(avg(vals)) : 0,
+      max: vals.length ? Math.round(Math.max(...vals)) : 0,
+      value: vals.length ? Math.round(avg(vals)) : 0,
+    };
+  });
+
+  const flat = [...daily.values()].flatMap((r) => r.vals);
+  const dailySums = [...daily.values()].map((r) => r.sum);
+  return {
+    device,
+    metric,
+    period,
+    buckets,
+    totals: {
+      min: metric === 'steps' || !flat.length ? null : Math.round(Math.min(...flat)),
+      avg: metric === 'steps' || !flat.length ? null : Math.round(avg(flat)),
+      max: metric === 'steps' || !flat.length ? null : Math.round(Math.max(...flat)),
+      total: metric === 'steps' ? dailySums.reduce((a, b) => a + b, 0) : flat.length,
+      count: flat.length,
+      // steps: mean of daily sums. hr/spo2: mean of the daily averages.
+      avg_per_day: !keys.length
+        ? null
+        : metric === 'steps'
+          ? Math.round(dailySums.reduce((a, b) => a + b, 0) / keys.length)
+          : Math.round(
+              avg(keys.map((k) => {
+                const v = daily.get(k).vals;
+                return v.length ? avg(v) : 0;
+              }))
+            ),
+      best: metric === 'steps' ? Math.max(...dailySums, 0) : null,
+      goal_hits: metric === 'steps'
+        ? dailySums.filter((v) => v >= 8000).length
+        : null,
+      active_days: keys.length,
+    },
+  };
+}
+
+
+module.exports = { handleAnalytics, handleMetricSeries };

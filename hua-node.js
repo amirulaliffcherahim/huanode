@@ -349,6 +349,7 @@ const server = http.createServer((req, res) => {
 
   // ---------- Endurance Science Engine v1 (PMC, Run Deep-Dive, Paces, Profile, Shoes) ----------
   if (u.pathname.startsWith('/api/analytics/') ||
+      u.pathname === '/api/metrics/series' ||
       u.pathname.startsWith('/api/workouts/fit/') ||
       u.pathname === '/api/workouts/annotate' ||
       u.pathname === '/api/profile' ||
@@ -356,6 +357,9 @@ const server = http.createServer((req, res) => {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
     const device = u.searchParams.get('device') || 'default';
 
+    if (u.pathname === '/api/metrics/series' && req.method === 'GET') {
+      return store.json(res, 200, analytics.handleMetricSeries(u.searchParams));
+    }
     if (u.pathname === '/api/analytics/overview' && req.method === 'GET') {
       const granularity = u.searchParams.get('granularity') || 'week';
       const range = u.searchParams.get('range') || '3M';
