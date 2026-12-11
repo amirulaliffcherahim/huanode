@@ -303,6 +303,17 @@ const server = http.createServer((req, res) => {
   }
 
   // ---------- sync command queue + run plans/schedules + events ----------
+  if (u.pathname === '/api/workouts/list' && req.method === 'GET') {
+    if (needsToken) return store.json(res, 401, { error: 'bad token' });
+    const dev = u.searchParams.get('device') || 'default';
+    const sport = u.searchParams.get('sport') || 'all';
+    const limit = Math.min(Number(u.searchParams.get('limit') || 200), 500);
+    return achievements
+      .listWorkouts(dev, { sport, limit })
+      .then((out) => store.json(res, 200, out))
+      .catch((e) => store.json(res, 500, { error: e.message }));
+  }
+
   if (u.pathname.startsWith('/api/sync/') ||
       (u.pathname.startsWith('/api/workouts/') &&
        u.pathname !== '/api/workouts/annotate' &&

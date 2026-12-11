@@ -513,6 +513,40 @@ async function getOverview({
  * Top 5 fastest efforts per standard distance (400m -> 42.2k), each linked to its
  * recorded activity canonical_id + strava_id.
  */
+/**
+ * Flat list of every workout hua-node knows about (band + Strava history that is
+ * already in the index). The app renders this instead of calling the Strava API.
+ */
+async function listWorkouts(device = 'default', { sport = 'all', limit = 200 } = {}) {
+  const index = await endurance.buildWorkoutIndex(device);
+  const rows = [];
+  for (const w of Object.values(index.workouts)) {
+    if (sport !== 'all' && w.sport_family !== sport) continue;
+    const src = w.sources || {};
+    const source = src.band && src.strava ? 'both' : src.band ? 'band' : src.strava ? 'strava' : 'unknown';
+    const s = w.summary || {};
+    rows.push({
+      canonical_id: w.canonical_id,
+      source,
+      sport_family: w.sport_family,
+      title: s.title || w.sport_raw || 'Workout',
+      date: w.local_date,
+      start_utc: w.start_utc,
+      distance_m: Math.round(s.distance_m || 0),
+      moving_s: Math.round(s.moving_s || s.elapsed_s || 0),
+      elev_gain_m: S.round(s.elev_gain_m || 0, 1),
+      avg_hr_bpm: s.avg_hr_bpm ?? null,
+      max_hr_bpm: s.max_hr_bpm ?? null,
+      gear_id: src.strava?.gear_id || null,
+      band_number: src.band?.number ?? null,
+      has_gps: Boolean(src.band?.has_gps || src.strava?.has_gps),
+      has_hr: Boolean(src.band?.has_hr || src.strava?.has_hr),
+    });
+  }
+  rows.sort((a, b) => (a.start_utc < b.start_utc ? 1 : -1));
+  return { device, count: rows.length, workouts: rows.slice(0, limit) };
+}
+
 async function getTopRecords(device = 'default') {
   const index = await endurance.buildWorkoutIndex(device);
   const distances = ['400m', '800m', '1k', '1.5k', '2k', '5k', '10k', '21.1k', '42.2k'];
@@ -564,6 +598,7 @@ async function getTopRecords(device = 'default') {
 }
 
 module.exports = {
+  listWorkouts,
   buildAchievements,
   getOverview,
   getTopRecords,
