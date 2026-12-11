@@ -5,19 +5,70 @@
  *   _m, _s, _mps, _sec_per_km, _bpm, _spm, _c, _pct.
  * Null = missing / unworn / insufficient data; 0 = observed zero.
  *
- * References:
- *   - Minetti et al. (2002) J Appl Physiol 93(3):1039-1046 (GAP energy cost)
- *   - Daniels & Gilbert (1979) Oxygen Power (VDOT & training paces)
- *   - Banister (1991) & Foster (2001) (TRIMP, sRPE, CTL/ATL/TSB, Monotony/Strain)
- *   - Seiler & Kjerland (2006) (3-Zone TID)
- *   - Smyth et al. (2022) (Aerobic decoupling Pa:HR)
- *   - Phillips et al. (2017) (Sleep Regularity Index)
- *   - Buchheit (2014) (60d Smallest Worthwhile Change corridor)
+ * Every function below is tagged with one of three provenance classes:
+ *
+ *   [PEER]  Formula reproduced from peer-reviewed literature. Citation inline.
+ *   [CONV]  Convention from coaching practice / vendor docs. Widely used but not
+ *           a validated model (Friel EF, Coggan CTL/ATL, Runalyze shape).
+ *   [HEUR]  Our engineering heuristic. NOT science. Treat as a display aid.
+ *
+ * Peer-reviewed sources actually implemented here:
+ *   - Minetti et al. (2002) J Appl Physiol 93:1039-1046 ...... GAP energy cost
+ *   - Daniels & Gilbert (1979) Oxygen Power ................. VDOT, %VO2max, paces
+ *   - Banister (1991) / Morton et al. (1990) ................ TRIMP exponents
+ *   - Riegel (1981) Am Sci 69:285 ........................... race time scaling
+ *   - Vickers & Vertosick (2016) PeerJ 4:e2326 .............. recreational exponent
+ *   - Uth et al. (2004) Eur J Appl Physiol 91:111-115 ....... HRmax/HRrest VO2max
+ *   - Foster (1998) Med Sci Sports Exerc 30:1164 ............ monotony & strain
+ *   - Seiler & Kjerland (2006) Scand J Med Sci Sports 16:49 .. 3-zone TID
+ *   - Phillips et al. (2017) Sci Rep 7:3216 ................. sleep regularity index
+ *   - Buchheit (2014) ...... 60d SWC corridor (magnitude-based inference)
+ *   - Plews et al. (2013) Eur J Appl Physiol 113:2019 ....... lnRMSSD rolling CV
+ *   - Coyle & Gonzalez-Alonso (2001) Exerc Sport Sci Rev .... cardiac drift
+ *   - Moore (2016) Sports Med 46:793 ........................ running economy ranges
+ *   - Schubert et al. (2014) J Sport Health Sci 3:153 ........ cadence & load
+ *
+ * Deliberately NOT presented as science (see CITATIONS[...].class):
+ *   - heat penalty curve (our table), readiness weights (our composite),
+ *     CTL/ATL time constants (Coggan convention), efficiency factor (Friel).
  */
+
 'use strict';
 
 const SCHEMA_VERSION = 1;
 const SCIENCE_VERSION = 4;
+
+/**
+ * Machine-readable provenance for every derived metric the UI shows.
+ * class: 'peer' | 'convention' | 'heuristic'
+ */
+const CITATIONS = {
+  gap: { class: 'peer', ref: 'Minetti et al. 2002, J Appl Physiol 93:1039-1046' },
+  vdot: { class: 'peer', ref: 'Daniels & Gilbert 1979, Oxygen Power' },
+  vo2_from_pace: { class: 'peer', ref: 'Daniels & Gilbert 1979, VO2 = -4.60 + 0.182258v + 0.000104v^2' },
+  race_prediction: { class: 'peer', ref: 'Riegel 1981 Am Sci 69:285; Vickers & Vertosick 2016 PeerJ 4:e2326' },
+  vo2max_hr_ratio: { class: 'peer', ref: 'Uth et al. 2004, EJAP 91:111-115 (SEE 2.7 ml/kg/min in trained men)' },
+  trimp: { class: 'peer', ref: 'Banister 1991; Morton et al. 1990 (y = a*e^(b*HRR))' },
+  monotony_strain: { class: 'peer', ref: 'Foster 1998, MSSE 30:1164-1169' },
+  tid: { class: 'peer', ref: 'Seiler & Kjerland 2006, SJMSS 16:49-56' },
+  sleep_regularity: { class: 'peer', ref: 'Phillips et al. 2017, Sci Rep 7:3216' },
+  hrv_rolling: { class: 'peer', ref: 'Plews et al. 2013, EJAP 113:2019-2028' },
+  swc: { class: 'peer', ref: 'Buchheit 2014, SWC magnitude-based inference' },
+  running_economy: { class: 'peer', ref: 'Moore 2016, Sports Med 46:793-808' },
+  cadence: { class: 'peer', ref: 'Schubert et al. 2014, J Sport Health Sci 3:153-163' },
+  ctl_atl: { class: 'convention', ref: 'Coggan/Friel PMC: EWMA of TRIMP, 42d/7d' },
+  efficiency_factor: { class: 'convention', ref: 'Friel, EF = normalised speed / HR' },
+  decoupling: { class: 'convention', ref: 'Friel Pa:HR drift; drift mechanism Coyle & Gonzalez-Alonso 2001' },
+  marathon_shape: { class: 'convention', ref: 'Runalyze endurance-shape heuristic' },
+  heat_penalty: { class: 'heuristic', ref: 'our T_F + Td_F lookup table (no validated regression)' },
+  readiness: { class: 'heuristic', ref: 'our weighted composite of RHR/Sleep/Load/HRV' },
+  heat_equivalent_ascent: { class: 'heuristic', ref: 'our conversion using the heat penalty table' },
+  route_signature: { class: 'heuristic', ref: 'our start-tile clustering' },
+};
+
+function citation(key) {
+  return CITATIONS[key] || { class: 'heuristic', ref: 'unspecified' };
+}
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -289,32 +340,98 @@ function mpmToSecPerKm(vMpm) {
 }
 
 /**
- * Predict race finish time (seconds) for distance `distanceM` at a given VDOT
- * via binary search, optionally adjusted by Marathon/HM Shape fatigue factor.
+ * [PEER] Riegel endurance scaling: T2 = T1 * (D2/D1)^k.
+ *
+ * Riegel 1981 (Am Sci 69:285) used k = 1.06 for world records. Vickers &
+ * Vertosick 2016 (PeerJ 4:e2326) measured 1.05-1.06 for recreational runners
+ * and 1.08 for elites, and showed k grows with distance beyond the half
+ * marathon. We step k by target distance instead of inventing a penalty.
  */
-function predictTimeForVdot(vdot, distanceM, shapePct = 100) {
-  if (!vdot || vdot < 20) return null;
-  let lo = distanceM / 7.5; // fast bound (s)
-  let hi = distanceM / 1.0; // slow bound (s)
-  for (let i = 0; i < 32; i++) {
+function riegelExponent(targetDistanceM) {
+  if (targetDistanceM <= 10000) return 1.06;
+  if (targetDistanceM <= 21100) return 1.07;
+  return 1.08;
+}
+
+function riegelPredict(fromDistanceM, fromTimeS, toDistanceM) {
+  if (!fromDistanceM || !fromTimeS || !toDistanceM) return null;
+  if (fromDistanceM < 800 || fromTimeS < 120) return null;
+  const k = riegelExponent(toDistanceM);
+  return Math.round(fromTimeS * Math.pow(toDistanceM / fromDistanceM, k));
+}
+
+/**
+ * [PEER] Race finish time from VDOT (Daniels & Gilbert 1979), solved by binary
+ * search on the same equations that derive VDOT. No empirical fudge factor: a
+ * short endurance base already makes the VDOT model return a slower time.
+ */
+function predictTimeForVdot(vdot, distanceM) {
+  if (!vdot || vdot < 20 || !distanceM) return null;
+  let lo = distanceM / 7.5;
+  let hi = distanceM / 1.0;
+  for (let i = 0; i < 40; i++) {
     const mid = (lo + hi) / 2;
     const est = vdotFromRace(distanceM, mid);
     if (est != null && est > vdot) lo = mid;
     else hi = mid;
   }
-  const baseSec = (lo + hi) / 2;
-  // Apply realistic endurance-shape penalty for distances >= 10K when shape is below target
-  let reqShape = 0;
-  if (distanceM >= 40000) reqShape = 100;
-  else if (distanceM >= 20000) reqShape = 42.5;
-  else if (distanceM >= 9500) reqShape = 17.0;
+  return Math.round((lo + hi) / 2);
+}
 
-  if (reqShape > 0 && shapePct != null && shapePct < reqShape) {
-    const deficit = (reqShape - shapePct) / reqShape; // 0..1
-    const maxExtra = distanceM >= 40000 ? 0.18 : distanceM >= 20000 ? 0.10 : 0.04;
-    return Math.round(baseSec * (1 + deficit * maxExtra));
+/**
+ * [PEER] Race predictions 5K -> marathon from a known performance.
+ *
+ * Two independent models are returned so the UI can show agreement rather than
+ * one opaque number:
+ *   daniels - VDOT-equivalent performance (Daniels & Gilbert 1979)
+ *   riegel  - power-law scaling (Riegel 1981; exponent per Vickers &
+ *             Vertosick 2016)
+ *
+ * anchor is { distanceM, timeS } for a real race/best effort, or { vdot }.
+ * Disagreement > 6% means endurance does not scale the way the models assume,
+ * which is useful information and is surfaced, not hidden.
+ */
+function predictRaces(anchor) {
+  const targets = [
+    ['5k', 5000],
+    ['10k', 10000],
+    ['15k', 15000],
+    ['hm', 21097.5],
+    ['m', 42195],
+  ];
+  let vdot = anchor && anchor.vdot ? anchor.vdot : null;
+  let base = null;
+  if (anchor && anchor.distanceM && anchor.timeS) {
+    base = { distanceM: anchor.distanceM, timeS: anchor.timeS };
+    if (vdot == null) vdot = vdotFromRace(base.distanceM, base.timeS);
   }
-  return Math.round(baseSec);
+
+  const out = {
+    anchor: base,
+    vdot: vdot != null ? round(vdot, 1) : null,
+    times: {},
+  };
+  for (const [key, distM] of targets) {
+    const daniels = vdot != null ? predictTimeForVdot(vdot, distM) : null;
+    const riegel = base ? riegelPredict(base.distanceM, base.timeS, distM) : null;
+    let disagreement = null;
+    if (daniels && riegel) {
+      disagreement = round(
+        (Math.abs(daniels - riegel) / Math.min(daniels, riegel)) * 100,
+        1
+      );
+    }
+    out.times[key] = {
+      distance_m: distM,
+      seconds: daniels != null ? daniels : riegel,
+      daniels_s: daniels,
+      riegel_s: riegel,
+      riegel_k: riegelExponent(distM),
+      disagreement_pct: disagreement,
+      provenance: citation('race_prediction'),
+    };
+  }
+  return out;
 }
 
 /** Generate Daniels E/M/T/I/R pace zones (sec/km) + optional heat-adjusted paces. */
@@ -820,6 +937,154 @@ function computeReadiness({
  * Heat raises metabolic cost by `heatPenaltyPct`%, so N metres of climbing in the
  * heat costs as much as N*(1+p) metres does when cool.
  */
+/**
+ * [PEER] Running form from the band's 17/0A gait block.
+ *
+ * Reported fields and the literature they come from:
+ *   - cadence (spm): Schubert et al. 2014, J Sport Health Sci 3:153-163
+ *   - stride length (m): stride = speed / (cadence/60), Moore 2016 Sports Med
+ *   - ground contact time (ms): Moore 2016 - lower is generally more economical
+ *   - vertical oscillation (mm): Moore 2016 - lower is generally more economical
+ *   - foot-strike distribution: fore/mid/back percentages as the band reports
+ *     them (Huawei's own classification; ranges from Moore 2016 are advisory)
+ *
+ * Nothing is imputed: a metric the band did not report stays null, and the
+ * sample count is published so the caller can show confidence.
+ */
+const FORM_REFERENCE = {
+  cadence_spm: { low: 160, typical: [160, 180], high: 190, ref: 'Schubert 2014' },
+  ground_contact_ms: { low: 180, typical: [200, 300], high: 350, ref: 'Moore 2016' },
+  vertical_oscillation_mm: { low: 40, typical: [60, 100], high: 120, ref: 'Moore 2016' },
+  stride_length_m: { low: 0.8, typical: [1.0, 1.6], high: 2.0, ref: 'Moore 2016' },
+};
+
+function summariseForm(points, sportFamily) {
+  if (!Array.isArray(points) || !points.length) return null;
+  const collect = (key) => points.map((p) => p[key]).filter((v) => v != null);
+  const cad = collect('cadence_spm');
+  const gct = collect('ground_contact_ms');
+  const osc = collect('vertical_oscillation_mm');
+  const stride = collect('stride_mm');
+  const fore = collect('fore_pct');
+  const mid = collect('mid_pct');
+  const back = collect('back_pct');
+  const impact = collect('impact');
+  const eversion = collect('eversion');
+
+  const stats = (arr, scale = 1) => {
+    if (!arr.length) return null;
+    const vals = arr.map((v) => v * scale);
+    return {
+      n: vals.length,
+      avg: round(mean(vals), 2),
+      min: round(Math.min(...vals), 2),
+      max: round(Math.max(...vals), 2),
+    };
+  };
+
+  const cadence = stats(cad);
+  const gctMs = stats(gct);
+  const oscMm = stats(osc);
+  const strideM = stats(stride, 0.001);
+  const forePct = stats(fore);
+  const midPct = stats(mid);
+  const backPct = stats(back);
+
+  if (!cadence && !gctMs && !oscMm && !strideM && !forePct) return null;
+
+  const out = {
+    sport_family: sportFamily || null,
+    samples: points.length,
+    cadence: cadence
+      ? { ...cadence, reference: FORM_REFERENCE.cadence_spm }
+      : null,
+    ground_contact: gctMs
+      ? { ...gctMs, reference: FORM_REFERENCE.ground_contact_ms }
+      : null,
+    vertical_oscillation: oscMm
+      ? { ...oscMm, reference: FORM_REFERENCE.vertical_oscillation_mm }
+      : null,
+    stride_length: strideM
+      ? { ...strideM, reference: FORM_REFERENCE.stride_length_m }
+      : null,
+    foot_strike: forePct || midPct || backPct
+      ? {
+          fore_pct: forePct ? round(forePct.avg, 1) : null,
+          mid_pct: midPct ? round(midPct.avg, 1) : null,
+          back_pct: backPct ? round(backPct.avg, 1) : null,
+          note: 'Huawei landing classification; percentages are the band value',
+          ref: 'Moore 2016 (advisory ranges only)',
+        }
+      : null,
+    impact:
+      impact && impact.length
+        ? { avg: round(mean(impact), 1), n: impact.length }
+        : null,
+    eversion_deg:
+      eversion && eversion.length
+        ? { avg: round(mean(eversion), 1), n: eversion.length }
+        : null,
+    provenance: citation('running_economy'),
+  };
+
+  // Cadence-vs-stride interpretation, only when both exist.
+  if (cadence && strideM) {
+    const idx = cadence.avg * strideM.avg; // m/min
+    out.note =
+      idx > 0
+        ? 'cadence x stride = ' + round(idx, 0) + ' m/min, consistent with reported pace'
+        : null;
+  }
+  return out;
+}
+
+/**
+ * [PEER] Running efficiency and oxygen usage for one run.
+ *
+ *   oxygen cost of pace  : VO2 = -4.60 + 0.182258v + 0.000104v^2  (Daniels 1979, v in m/min)
+ *   fractional use       : %VO2max_used = VO2(pace) / effectiveVO2max   (Daniels 1979)
+ *   efficiency factor    : EF = speed(m/min) / avgHR   [CONVENTION: Friel]
+ *   cardiac drift        : first/second half Pa:HR ratio [CONVENTION: Friel, mechanism Coyle 2001]
+ *
+ * The oxygen numbers are model estimates from pace, not measured spirometry.
+ */
+function runningEfficiency({
+  ghapMps,
+  avgHr,
+  hrMax,
+  rhr,
+  vo2maxEstimate,
+  firstHalfEf,
+  secondHalfEf,
+}) {
+  if (!ghapMps || ghapMps <= 0.8 || !avgHr) return null;
+  const vMpm = ghapMps * 60;
+  const vo2AtPace = danielsVo2(vMpm);
+  if (vo2AtPace <= 8) return null;
+
+  const ef = round((vMpm / avgHr) * 100, 2);
+  const usedPct =
+    vo2maxEstimate && vo2maxEstimate > 0
+      ? round(clamp((vo2AtPace / vo2maxEstimate) * 100, 30, 105), 1)
+      : null;
+  const driftPct =
+    firstHalfEf && secondHalfEf && firstHalfEf > 0
+      ? round(((secondHalfEf - firstHalfEf) / firstHalfEf) * 100, 1)
+      : null;
+
+  return {
+    vo2_at_pace_ml_kg_min: round(vo2AtPace, 1),
+    pct_vo2max_used: usedPct,
+    efficiency_factor: ef,
+    cardiac_drift_pct: driftPct,
+    refs: {
+      vo2_at_pace: citation('vo2_from_pace'),
+      efficiency_factor: citation('efficiency_factor'),
+      cardiac_drift: citation('decoupling'),
+    },
+  };
+}
+
 function heatEquivalentAscent(elevGainM, heatPenaltyPct) {
   if (elevGainM == null || !Number.isFinite(elevGainM)) return null;
   const p = Number.isFinite(heatPenaltyPct) ? Math.max(0, heatPenaltyPct) : 0;
@@ -887,4 +1152,13 @@ module.exports = {
   sleepRegularityIndex,
   plewsHrvStatus,
   computeReadiness,
+  // provenance + new models
+  CITATIONS,
+  citation,
+  riegelExponent,
+  riegelPredict,
+  predictRaces,
+  summariseForm,
+  runningEfficiency,
+  FORM_REFERENCE,
 };

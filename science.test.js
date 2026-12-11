@@ -35,12 +35,14 @@ test('Daniels VDOT matches known 5K benchmarks (30:17 -> ~30.7, 20:00 -> ~49.8)'
   const v20 = S.vdotFromRace(5000, 20 * 60);
   assert(v20 > 48.5 && v20 < 51.0, `20:00 5K VDOT=${v20}`);
   // Round-trip race predictor
-  const pred5k = S.predictTimeForVdot(v30, 5000, 100);
+  const pred5k = S.predictTimeForVdot(v30, 5000);
   assert(Math.abs(pred5k - (30 * 60 + 17)) <= 5, `round-trip 5K=${pred5k}`);
-  // Low marathon shape penalizes HM prediction honestly
-  const hmFull = S.predictTimeForVdot(v30, 21097.5, 100);
-  const hmLow = S.predictTimeForVdot(v30, 21097.5, 20);
-  assert(hmLow > hmFull + 200, `low shape HM (${hmLow}) should be slower than full (${hmFull})`);
+  // Riegel cross-check: a 5K scales to a slower 10K and marathon
+  const tenK = S.riegelPredict(5000, 30 * 60 + 17, 10000);
+  const marathon = S.riegelPredict(5000, 30 * 60 + 17, 42195);
+  assert(tenK > 30 * 60 + 17 && marathon > tenK, 'distance scaling must be monotonic');
+  // The invented shape penalty is gone: predictTimeForVdot takes no shape arg
+  assert.strictEqual(S.predictTimeForVdot.length, 2, 'predictTimeForVdot(vdot, distanceM)');
 });
 
 test('VDOT training paces return E/M/T/I/R and slow down in tropical heat', () => {

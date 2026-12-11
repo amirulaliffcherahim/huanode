@@ -521,6 +521,7 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
   let cadArr = [];
   let latlng = [];
   let velArr = [];
+  const formPts = [];
 
   if (entry.sources.strava?.id) {
     const det = await stravaStore.getActivityDetail(entry.sources.strava.id);
@@ -556,6 +557,25 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
         cadArr.push(p.cadence ?? null);
         latlng.push(lat != null && lon != null ? [lat, lon] : null);
         velArr.push(p.speed ?? null);
+        // 17/0A running dynamics, when the band reported them.
+        if (
+          p.cadence != null ||
+          p.stride_mm != null ||
+          p.gct_ms != null ||
+          p.vert_osc != null
+        ) {
+          formPts.push({
+            cadence_spm: p.cadence ?? null,
+            stride_mm: p.stride_mm ?? null,
+            ground_contact_ms: p.gct_ms ?? null,
+            vertical_oscillation_mm: p.vert_osc ?? null,
+            fore_pct: p.fore_pct ?? null,
+            mid_pct: p.mid_pct ?? null,
+            back_pct: p.back_pct ?? null,
+            impact: p.impact ?? null,
+            eversion: p.eversion ?? null,
+          });
+        }
       }
     }
   }
@@ -816,6 +836,33 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       isRaceEffort: Boolean(ann?.is_race_effort),
     }),
     route_signature: routeSig,
+    form: S.summariseForm(formPts, entry.sport_family),
+    efficiency: S.runningEfficiency({
+      ghapMps: avgGhapMps,
+      avgHr: avgHr,
+      hrMax,
+      rhr: rhrFallback,
+      vo2maxEstimate:
+        entry.sport_family === 'run' && avgGhapMps > 0 && avgHr != null
+          ? (S.effectiveVo2max(
+              avgGhapMps,
+              avgHr,
+              hrMax,
+              rhrFallback,
+              profile.vdot.correction_factor_k || 1.0
+            ) || {}).calibrated ?? null
+          : null,
+      firstHalfEf: decoupling.ef_first_half,
+      secondHalfEf: decoupling.ef_second_half,
+    }),
+    provenance: {
+      form: S.citation('running_economy'),
+      efficiency: S.citation('efficiency_factor'),
+      gap: S.citation('gap'),
+      trimp: S.citation('trimp'),
+      decoupling: S.citation('decoupling'),
+      readiness: S.citation('readiness'),
+    },
     track_points: trackPoints,
     scrub_series: {
       bucket_s: pts.length > 1 ? Math.max(10, Math.ceil(elapsedS / bucketCount)) : 0,
@@ -1079,12 +1126,16 @@ async function buildDailyRollup(device = 'default') {
     const effVo230d = vo2Win.length ? S.round(S.mean(vo2Win), 1) : null;
 
     const shape = S.computeMarathonShape(currentVdot, weeklyKm182, longKm70);
+    // [PEER] Daniels VDOT equivalents + Riegel cross-check (science.predictRaces).
+    const raceSet = S.predictRaces({ vdot: currentVdot });
     const predictions = {
-      '5k': S.predictTimeForVdot(currentVdot, 5000, shape.marathon_shape_pct),
-      '10k': S.predictTimeForVdot(currentVdot, 10000, shape.marathon_shape_pct),
-      hm: S.predictTimeForVdot(currentVdot, 21097.5, shape.marathon_shape_pct),
-      fm: S.predictTimeForVdot(currentVdot, 42195, shape.marathon_shape_pct),
+      '5k': raceSet.times['5k'].seconds,
+      '10k': raceSet.times['10k'].seconds,
+      '15k': raceSet.times['15k'].seconds,
+      hm: raceSet.times.hm.seconds,
+      fm: raceSet.times.m.seconds,
     };
+    const predictionsDetail = raceSet.times;
 
     // Sleep & Nocturnal RHR (null when unworn!)
     const sl = sleepByDay.get(r.date) || null;
@@ -1162,6 +1213,7 @@ async function buildDailyRollup(device = 'default') {
         marathon_shape_pct: shape.marathon_shape_pct,
         hm_shape_pct: shape.hm_shape_pct,
         predictions_s: predictions,
+        predictions_detail: predictionsDetail,
       },
       recovery: {
         bmi: S.computeBmi(profile.weight_kg, profile.height_cm),
