@@ -1,0 +1,207 @@
+/**
+ * Deterministic training guardrails. The LLM only arranges sessions inside
+ * these limits; it never invents load, pace or medical rules.
+ *
+ * Inputs come from stores hua-node already computes:
+ *   PMC (CTL/ATL/TSB), VDOT + pace bands, 14d running volume, sleep average,
+ *   pain/soreness annotations, next race event, risk safe-max.
+ */
+const science = require('./science');
+
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+function isoDate(d) {
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    d.getUTCDate(),
+  ).padStart(2, '0')}`;
+}
+
+function nextMonday(from = new Date()) {
+  const d = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate()));
+  const dow = d.getUTCDay(); // 0 Sun
+  const add = dow === 1 ? 0 : (8 - dow) % 7;
+  d.setUTCDate(d.getUTCDate() + add);
+  return isoDate(d);
+}
+
+function sum(arr) {
+  return arr.reduce((a, b) => a + (Number(b) || 0), 0);
+}
+
+async function buildContext(device, opts = {}) {
+  // Lazy requires keep module load order simple for tests.
+  const endurance = require('./endurance-store');
+  const store = require('./health-store');
+  const analytics = require('./analytics');
+  const queue = require('./sync-queue');
+  const risk = require('./risk');
+
+  const pmc = await endurance.getPmcResponse(30, device);
+  const latest = pmc.latest_day || {};
+  const days = pmc.series || [];
+  const today = new Date();
+
+  // Last-14-day running volume, in Monday-aligned weekly buckets.
+  const runs14 = days
+    .slice(-14)
+    .flatMap((d) =>
+      (d.workout_ids || []).length || d.activity?.run_distance_m
+        ? [{ date: d.date, distanceKm: (d.activity?.run_distance_m || 0) / 1000 }]
+        : [],
+    );
+  const km14 = sum(runs14.map((r) => r.distanceKm));
+  const weekStartOf = (dateStr) => {
+    const d = new Date(dateStr + 'T00:00:00Z');
+    const dow = (d.getUTCDay() + 6) % 7;
+    d.setUTCDate(d.getUTCDate() - dow);
+    return d.toISOString().slice(0, 10);
+  };
+  const weeklyKm = {};
+  for (const d of days) {
+    const wk = weekStartOf(d.date);
+    weeklyKm[wk] = (weeklyKm[wk] || 0) + (d.activity?.run_distance_m || 0) / 1000;
+  }
+  const currWeekStart = weekStartOf(isoDate(today));
+  const prevWeekStart = isoDate(
+    new Date(Date.parse(currWeekStart + 'T00:00:00Z') - 7 * 86400000),
+  );
+  const lastWeekKm = Math.round((weeklyKm[prevWeekStart] || 0) * 10) / 10;
+  const twoWeekAvgKm =
+    Math.round((((weeklyKm[prevWeekStart] || 0) + (weeklyKm[currWeekStart] || 0)) / 2) * 10) / 10;
+
+  // Sleep + pain from existing stores.
+  const a = analytics.handleAnalytics(new URLSearchParams({ device, days: '14' }));
+  const sleep14 = Number(a?.baselines?.sleepMinutes7d) || null;
+
+  const anns = endurance.getAnnotations().annotations || {};
+  const painEntries = Object.entries(anns)
+    .map(([id, v]) => ({
+      id,
+      soreness: v?.soreness ?? null,
+      site: v?.pain_site || null,
+      // Annotations store ISO strings; Number() on those is NaN.
+      updatedAt: Math.floor(Date.parse(v?.updated_at || '') / 1000) || 0,
+    }))
+    .filter((p) => p.site || p.soreness != null)
+    .sort((x, y) => y.updatedAt - x.updatedAt);
+  const recentPain = painEntries.find(
+    // Tendon pain lingers: a 14-day window keeps speedwork off a sore Achilles.
+    (p) => Date.now() / 1000 - p.updatedAt <= 14 * 86400,
+  ) || null;
+
+  const events = (queue.handleEventsGet(new URLSearchParams({ device })).events || [])
+    .filter((e) => e.date && e.date >= isoDate(today))
+    .sort((x, y) => (x.date < y.date ? -1 : 1));
+  const nextEvent = events[0] || null;
+  const daysToRace = nextEvent
+    ? Math.ceil((Date.parse(nextEvent.date + 'T00:00:00Z') - Date.now()) / 86400000)
+    : null;
+
+  const vdot = latest.fitness?.vdot_current || endurance.getProfile().vdot?.current_vdot || 30.8;
+  const paces = science.vdotTrainingPaces(vdot).zones;
+  const tsb = latest.pmc?.run_tsb ?? 0;
+
+  // Risk's safe max, when the engine can build its day list.
+  let safeMaxKm = null;
+  try {
+    const rollup = await endurance.buildDailyRollup(device);
+    const r = risk.computeRisk(rollup.days || [], {});
+    safeMaxKm = r.safe_max_km_today ?? null;
+  } catch (_) {
+    safeMaxKm = null;
+  }
+
+  return {
+    device,
+    weekStart: opts.weekStart || nextMonday(),
+    vdot,
+    paces,
+    ctl: latest.pmc?.run_ctl ?? null,
+    atl: latest.pmc?.run_atl ?? null,
+    tsb,
+    rhr: latest.recovery?.nocturnal_rhr_bpm ?? null,
+    sleep14_min: sleep14,
+    lastWeekKm,
+    twoWeekAvgKm,
+    km14: Math.round(km14 * 10) / 10,
+    recentPain,
+    nextEvent,
+    daysToRace,
+    safeMaxKm,
+    projection: latest.fitness?.predictions_s || null,
+  };
+}
+
+function racePhase(daysToRace) {
+  if (daysToRace == null) return 'base';
+  if (daysToRace <= 14) return 'taper';
+  if (daysToRace <= 42) return 'peak';
+  if (daysToRace <= 84) return 'build';
+  return 'base';
+}
+
+/**
+ * Hard envelope. Every rule here is deterministic and testable.
+ */
+function computeEnvelope(ctx, prefs = {}) {
+  const avg = ctx.twoWeekAvgKm || 0;
+  const tsb = Number(ctx.tsb) || 0;
+  const sleepDebt = ctx.sleep14_min != null && ctx.sleep14_min < 360;
+  const painGate =
+    ctx.recentPain &&
+    (Number(ctx.recentPain.soreness) >= 3 || ctx.recentPain.site);
+  const deload = tsb < -15 || sleepDebt;
+
+  let cap = avg > 0 ? avg * 1.1 : 15;
+  if (deload) cap = Math.max(6, cap * 0.75);
+  if (ctx.safeMaxKm != null) cap = Math.min(cap, ctx.safeMaxKm * 3);
+  cap = Math.round(cap * 10) / 10;
+
+  const maxSingle = Math.round(
+    Math.min(
+      ctx.safeMaxKm != null ? ctx.safeMaxKm : cap * 0.5,
+      Math.max(4, cap * 0.45),
+      painGate ? 5 : 999,
+    ) * 10,
+  ) / 10;
+
+  const intensityGate = painGate ? 'easy_only' : 'normal';
+  const phase = racePhase(ctx.daysToRace);
+  const qualityDays = (prefs.quality_days || []).filter((d) => DAYS.includes(d));
+
+  return {
+    max_weekly_km: cap,
+    max_single_run_km: maxSingle,
+    intensity_gate: intensityGate,
+    race_phase: phase,
+    deload_reason: tsb < -15 ? 'tsb_below_-15' : sleepDebt ? 'sleep_debt' : null,
+    pain_guard: painGate
+      ? {
+          site: ctx.recentPain.site || 'focal pain',
+          soreness: ctx.recentPain.soreness,
+          rule: 'easy_only + no speedwork; tendon loading only',
+        }
+      : null,
+    paces_sec_per_km: {
+      easy: ctx.paces.E.adjusted_sec_per_km,
+      long: ctx.paces.E.adjusted_sec_per_km,
+      threshold: ctx.paces.T.adjusted_sec_per_km,
+      interval: ctx.paces.I.adjusted_sec_per_km,
+    },
+    quality_days: intensityGate === 'easy_only' ? [] : qualityDays,
+    runs_per_week: Math.min(Math.max(Number(prefs.runs_per_week) || 4, 2), 6),
+    calisthenics_per_week: Math.min(
+      Math.max(Number(prefs.calisthenics_per_week) || 3, 0),
+      5,
+    ),
+  };
+}
+
+module.exports = {
+  DAYS,
+  buildContext,
+  computeEnvelope,
+  nextMonday,
+  racePhase,
+  isoDate,
+};

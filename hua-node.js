@@ -26,6 +26,7 @@ const { rinexToRtcm } = require('./rinex2rtcm.js');
 const store = require('./health-store.js');
 const analytics = require('./analytics.js');
 const percentiles = require('./percentiles.js');
+const aiPlanner = require('./ai-planner.js');
 const queue = require('./sync-queue.js');
 const wfMaker = require('./watchface-maker.js');
 const hwtUnpack = require('./hwt-unpack.js');
@@ -340,7 +341,8 @@ const server = http.createServer((req, res) => {
        u.pathname !== '/api/workouts/annotate' &&
        !u.pathname.startsWith('/api/workouts/fit/')) ||
       u.pathname === '/api/events' ||
-      u.pathname.startsWith('/api/calendar')) {
+      u.pathname.startsWith('/api/calendar') ||
+      u.pathname.startsWith('/api/planner')) {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
     if (req.method === 'POST') {
       return store.readBody(req, (err, body) => {
@@ -352,6 +354,25 @@ const server = http.createServer((req, res) => {
             case '/api/workouts/plans': return store.json(res, 200, queue.handlePlanPost(body));
             case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulePost(body));
             case '/api/events': return store.json(res, 200, queue.handleEventPost(body));
+            case '/api/planner/generate': {
+              const dev = body.device || u.searchParams.get('device') || 'default';
+              return aiPlanner
+                .generate(dev, { weekStart: body.week_start, force: body.force === true })
+                .then((out) => store.json(res, 200, out))
+                .catch((e) => store.json(res, 500, { error: e.message }));
+            }
+            case '/api/planner/accept': {
+              const dev = body.device || u.searchParams.get('device') || 'default';
+              return store.json(res, 200, aiPlanner.accept(dev));
+            }
+            case '/api/planner/dismiss': {
+              const dev = body.device || u.searchParams.get('device') || 'default';
+              return store.json(res, 200, aiPlanner.dismiss(dev));
+            }
+            case '/api/planner/prefs': {
+              const dev = body.device || u.searchParams.get('device') || 'default';
+              return store.json(res, 200, { prefs: aiPlanner.savePrefs(dev, body.prefs || {}) });
+            }
             case '/api/calendar/mark': {
               const date = String(body.date || '');
               if (!new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$').test(date)) {
@@ -379,6 +400,14 @@ const server = http.createServer((req, res) => {
       case '/api/workouts/plans': return store.json(res, 200, queue.handlePlansGet(u.searchParams));
       case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulesGet(u.searchParams));
       case '/api/events': return store.json(res, 200, queue.handleEventsGet(u.searchParams));
+      case '/api/planner/prefs': {
+        const dev = u.searchParams.get('device') || 'default';
+        return store.json(res, 200, { prefs: aiPlanner.prefsOf(dev) });
+      }
+      case '/api/planner/latest': {
+        const dev = u.searchParams.get('device') || 'default';
+        return store.json(res, 200, { plan: aiPlanner.latestPlan(dev) });
+      }
       case '/api/calendar': {
         const from = u.searchParams.get('from') || '';
         const to = u.searchParams.get('to') || '';
@@ -418,6 +447,7 @@ const server = http.createServer((req, res) => {
             pain,
             events: queue.handleEventsGet(u.searchParams).events.filter((e) => inRange(e.date)),
             plans: queue.handlePlansGet(u.searchParams).plans,
+            sessions: aiPlanner.sessionsInRange(dev, from, to),
             schedules: queue.handleSchedulesGet(u.searchParams).schedules,
           });
         }).catch((e) => store.json(res, 500, { error: e.message }));
@@ -908,6 +938,18 @@ const STRAVA_WATCH_MIN = Number(process.env.STRAVA_WATCH_INTERVAL_MIN || 0);
 if (STRAVA_WATCH_MIN > 0) {
   require('./strava-watch').start({ intervalMs: STRAVA_WATCH_MIN * 60000 });
 }
+// Weekly planner cron: Sunday 12:00 Asia/Kuala_Lumpur, idempotent per week.
+setInterval(() => {
+  try {
+    const devices = [...new Set(store
+      .readJsonlForDevices('workouts')
+      .map((r) => r.device))];
+    aiPlanner.cronTick(devices);
+  } catch (e) {
+    log('planner cron skipped:', e.message);
+  }
+}, 10 * 60 * 1000);
+
 server.listen(PORT, () => {
   log(`hua-node listening on :${PORT}`);
   log(`  AGNSS_RINEX=${RINEX_MODE} (base ${RINEX_BASE}, max ${RINEX_MAX_BYTES} B)`);

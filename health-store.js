@@ -655,6 +655,7 @@ module.exports = {
   handleSummary,
   readAll,
   readAllProjected,
+  readJsonlForDevices,
   readWorkoutByNumber,
   append,
   dedupeBy,
