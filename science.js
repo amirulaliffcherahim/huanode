@@ -36,7 +36,7 @@
 'use strict';
 
 const SCHEMA_VERSION = 1;
-const SCIENCE_VERSION = 5;
+const SCIENCE_VERSION = 6; // 6: one decoupling convention, nocturnal RHR guard, SRTM elevation
 
 /**
  * Machine-readable provenance for every derived metric the UI shows.
@@ -728,20 +728,36 @@ function scanBestEfforts(timeS, distM, { vdot = 35, isRaceEffort = false } = {})
 // 6. Recovery: Nocturnal RHR, 14d Sleep Regularity Index (SRI), SWC Readiness
 // ---------------------------------------------------------------------------
 
-/** Lowest 30-minute rolling mean HR during sleep samples [{ ts, hr }]. */
+/**
+ * Lowest 30-minute rolling mean HR during sleep, time-windowed.
+ * Refuses sparse or short nights: a few scattered awake samples used to be
+ * averaged and reported as a nocturnal minimum (that produced 71 bpm while the
+ * band's own daily resting HR read 58). Returns null instead of guessing.
+ */
 function nocturnalRhr(sleepSamples) {
-  const hrs = (sleepSamples || []).filter((s) => s.hr > 35 && s.hr < 130).map((s) => s.hr);
-  if (hrs.length < 15) return hrs.length ? round(mean(hrs), 1) : null;
-  const win = Math.min(30, hrs.length);
+  const pts = (sleepSamples || [])
+    .filter((x) => x.hr > 30 && x.hr < 130 && Number.isFinite(x.ts))
+    .sort((a, b) => a.ts - b.ts);
+  if (pts.length < 30) return null;
+  const spanS = pts[pts.length - 1].ts - pts[0].ts;
+  if (spanS < 3 * 3600) return null;
+  if (pts.length < (spanS / 60) * 0.5) return null;
+
+  let best = null;
+  let j = 0;
   let sum = 0;
-  for (let i = 0; i < win; i++) sum += hrs[i];
-  let best = sum / win;
-  for (let i = win; i < hrs.length; i++) {
-    sum += hrs[i] - hrs[i - win];
-    const m = sum / win;
-    if (m < best) best = m;
+  for (let i = 0; i < pts.length; i++) {
+    sum += pts[i].hr;
+    while (pts[i].ts - pts[j].ts > 30 * 60) {
+      sum -= pts[j].hr;
+      j++;
+    }
+    if (pts[i].ts - pts[j].ts >= 15 * 60) {
+      const m = sum / (i - j + 1);
+      if (best == null || m < best) best = m;
+    }
   }
-  return round(best, 1);
+  return best == null ? null : round(best, 1);
 }
 
 /**
@@ -1070,9 +1086,11 @@ function runningEfficiency({
     vo2maxEstimate && vo2maxEstimate > 0
       ? round(clamp((vo2AtPace / vo2maxEstimate) * 100, 30, 105), 1)
       : null;
+  // Friel Pa:HR drift: (EF1 - EF2) / EF1 * 100, positive = aerobic decoupling.
+  // computeDecoupling uses the same formula; this alias must never invert it.
   const driftPct =
     firstHalfEf && secondHalfEf && firstHalfEf > 0
-      ? round(((secondHalfEf - firstHalfEf) / firstHalfEf) * 100, 1)
+      ? round(((firstHalfEf - secondHalfEf) / firstHalfEf) * 100, 1)
       : null;
 
   return {

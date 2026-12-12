@@ -25,6 +25,7 @@ const { URL } = require('url');
 const { rinexToRtcm } = require('./rinex2rtcm.js');
 const store = require('./health-store.js');
 const analytics = require('./analytics.js');
+const percentiles = require('./percentiles.js');
 const queue = require('./sync-queue.js');
 const wfMaker = require('./watchface-maker.js');
 const hwtUnpack = require('./hwt-unpack.js');
@@ -354,7 +355,15 @@ const server = http.createServer((req, res) => {
       u.pathname === '/api/workouts/annotate' ||
       u.pathname === '/api/profile' ||
       u.pathname === '/api/shoes') {
-    if (needsToken) return store.json(res, 401, { error: 'bad token' });
+    // Only device-scoped routes need the param; /api/profile and /api/shoes are
+    // global, and forcing them to send one broke profile reads.
+    const deviceScoped =
+      u.pathname.startsWith('/api/analytics/') ||
+      u.pathname === '/api/metrics/series' ||
+      u.pathname.startsWith('/api/workouts/fit/');
+    if (deviceScoped && !u.searchParams.get('device')) {
+      return store.json(res, 400, { error: 'device query param required' });
+    }
     const device = u.searchParams.get('device') || 'default';
 
     if (u.pathname === '/api/metrics/series' && req.method === 'GET') {
@@ -419,6 +428,36 @@ const server = http.createServer((req, res) => {
       const days = Number(u.searchParams.get('days') || 90);
       return endurance.getPmcResponse(days, device)
         .then((out) => store.json(res, 200, out))
+        .catch((e) => store.json(res, 500, { error: e.message }));
+    }
+    if (u.pathname === '/api/analytics/percentiles' && req.method === 'GET') {
+      // Same numbers the app shows: run-calibrated VDOT and its race
+      // predictions, falling back to the HR-derived VO2max estimate.
+      return endurance
+        .getPmcResponse(30, device)
+        .then((pmc) => {
+          const day = pmc.latest_day || {};
+          const vdot = day.fitness && day.fitness.vdot_current;
+          const preds = (day.fitness && day.fitness.predictions_s) || {};
+          const a = analytics.handleAnalytics(new URLSearchParams({ device, days: '30' }));
+          return store.json(
+            res,
+            200,
+            percentiles.buildReport({
+              profile: endurance.getProfile(),
+              physiology: {
+                ...a.physiology,
+                vo2Max: vdot || a.physiology.vo2Max,
+                vo2MaxSource: vdot ? 'vdot' : 'uth',
+              },
+              predictions: {
+                pace5kSec: preds['5k'] || a.predictions.pace5kSec,
+                t10kSec: preds['10k'] || a.predictions.t10kSec,
+                tHalfSec: preds['hm'] || a.predictions.tHalfSec,
+              },
+            }),
+          );
+        })
         .catch((e) => store.json(res, 500, { error: e.message }));
     }
     if (u.pathname.startsWith('/api/analytics/run/') && req.method === 'GET') {

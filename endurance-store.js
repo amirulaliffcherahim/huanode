@@ -985,6 +985,7 @@ async function buildDailyRollup(device = 'default') {
 
   const stepsByDay = new Map();
   const sampleHrsByDay = new Map();
+  const bandRhrByDay = new Map();
   const spo2MinByDay = new Map();
   for (const s of samples) {
     const d = localDateFromEpochS(s.ts);
@@ -993,6 +994,11 @@ async function buildDailyRollup(device = 'default') {
       const a = sampleHrsByDay.get(d) || [];
       a.push({ ts: s.ts, hr: s.hr });
       sampleHrsByDay.set(d, a);
+    }
+    if (s.rhr > 0) {
+      const a = bandRhrByDay.get(d) || [];
+      a.push(s.rhr);
+      bandRhrByDay.set(d, a);
     }
     if (s.spo2 > 70 && s.spo2 <= 100) {
       const cur = spo2MinByDay.get(d);
@@ -1039,6 +1045,20 @@ async function buildDailyRollup(device = 'default') {
       sleepVecByDay.set(d, vec);
     }
     sleepByDay.set(d, rec);
+  }
+
+  // Nocturnal RHR must see sleep-window samples only. Feeding a whole
+  // calendar day mixed awake readings into the rolling minimum.
+  const nightHrByDay = new Map();
+  {
+    const allHr = [...sampleHrsByDay.values()].flat().sort((a, b) => a.ts - b.ts);
+    for (const night of nights) {
+      const d = localDateFromEpochS(night.endTs + 60);
+      nightHrByDay.set(
+        d,
+        allHr.filter((x) => x.ts >= night.startTs - 300 && x.ts <= night.endTs + 300),
+      );
+    }
   }
 
   // Determine dense date range (up to 365 days ending today MYT)
@@ -1197,7 +1217,14 @@ async function buildDailyRollup(device = 'default') {
 
     // Sleep & Nocturnal RHR (null when unworn!)
     const sl = sleepByDay.get(r.date) || null;
-    const nocRhr = S.nocturnalRhr(sampleHrsByDay.get(r.date));
+    // One canonical resting HR: the nocturnal minimum when the night is dense
+    // enough to trust, else the band's own daily value. Readiness and risk must
+    // never disagree about what 'resting HR' means.
+    const nocRhrRaw = S.nocturnalRhr(nightHrByDay.get(r.date) || []);
+    const bandRhrVals = bandRhrByDay.get(r.date) || [];
+    const bandRhr = bandRhrVals.length ? S.round(S.mean(bandRhrVals), 1) : null;
+    const nocRhr = nocRhrRaw ?? bandRhr;
+    const rhrSource = nocRhrRaw != null ? 'nocturnal' : nocRhr != null ? 'band_daily' : null;
     const rhrWin60 = rhrHistory.slice(-60);
     const rhrMean60 = rhrWin60.length >= 3 ? S.round(S.mean(rhrWin60), 1) : null;
     const rhrSd60 = rhrWin60.length >= 5 ? S.round(S.stddev(rhrWin60), 2) : null;
@@ -1276,6 +1303,7 @@ async function buildDailyRollup(device = 'default') {
       recovery: {
         bmi: S.computeBmi(profile.weight_kg, profile.height_cm),
         nocturnal_rhr_bpm: nocRhr,
+        rhr_source: rhrSource,
         rhr_60d_mean: rhrMean60,
         rhr_60d_sd: rhrSd60,
         rhr_z_score: rdy.rhr_z_score,

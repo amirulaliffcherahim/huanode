@@ -37,7 +37,10 @@ function saveCache() {
   }
 }
 
-const keyOf = (lat, lon) => `${lat.toFixed(3)},${lon.toFixed(3)}`;
+// 5 decimals (~1 m). 3 decimals quantised the whole park into ~14 cells and
+// turned smooth terrain into a staircase, so the same run produced different
+// elevation gain depending on cache state.
+const keyOf = (lat, lon) => `${lat.toFixed(5)},${lon.toFixed(5)}`;
 
 function request(locations) {
   const q = locations.map(([lat, lon]) => `${lat},${lon}`).join('|');

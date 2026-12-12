@@ -112,12 +112,22 @@ function handleAnalytics(q) {
     }))
     .sort((a, b) => (a.day < b.day ? -1 : 1));
 
-  // Baselines: 7d vs 28d
-  const s7 = samples.filter((s) => s.ts >= cutoff7);
-  const s28 = samples.filter((s) => s.ts >= cutoff28);
+  // Baselines: 7d vs 28d, both ending yesterday. Including today made the
+  // comparison read "+0 vs 28d avg" whenever today's only sample stood in for
+  // the whole window.
+  const todayStartSec = Math.floor(
+    (Date.parse(localDay(nowSec) + 'T00:00:00+08:00')) / 1000,
+  );
+  const s7 = samples.filter((s) => s.ts >= cutoff7 && s.ts < todayStartSec);
+  const s28 = samples.filter((s) => s.ts >= cutoff28 && s.ts < todayStartSec);
 
-  const rhr7 = avg(s7.filter((s) => s.rhr > 0).map((s) => s.rhr));
-  const rhr28 = avg(s28.filter((s) => s.rhr > 0).map((s) => s.rhr));
+  const rhrVals7 = s7.filter((s) => s.rhr > 0).map((s) => s.rhr);
+  const rhrVals28 = s28.filter((s) => s.rhr > 0).map((s) => s.rhr);
+  // A baseline needs distinct days, not rows: minute samples all repeat the
+  // same daily value, which made "+0 vs 28d avg" compare a day to itself.
+  const rhrDays = (rows) => new Set(rows.filter((s) => s.rhr > 0).map((s) => localDay(s.ts))).size;
+  const rhr7 = rhrDays(s7) >= 2 ? avg(rhrVals7) : null;
+  const rhr28 = rhrDays(s28) >= 7 ? avg(rhrVals28) : null;
   const spo2Vals7 = s7.filter((s) => s.spo2 > 0).map((s) => s.spo2);
   const spo2Avg7 = avg(spo2Vals7);
   const spo2Min7 = spo2Vals7.length ? Math.min(...spo2Vals7) : null;
@@ -221,6 +231,19 @@ function handleAnalytics(q) {
     else if (h < karvonenZones[4]) zoneMinutes.z4++;
     else zoneMinutes.z5++;
   }
+  // The card labels this window 7d; samples span up to 30d, so compute it
+  // separately instead of mislabelling a month as a week.
+  const zoneMinutes7d = { z1: 0, z2: 0, z3: 0, z4: 0, z5: 0 };
+  for (const samp of s7) {
+    const h = samp.hr;
+    if (!(h > 35 && h < 230)) continue;
+    if (h < karvonenZones[1]) zoneMinutes7d.z1++;
+    else if (h < karvonenZones[2]) zoneMinutes7d.z2++;
+    else if (h < karvonenZones[3]) zoneMinutes7d.z3++;
+    else if (h < karvonenZones[4]) zoneMinutes7d.z4++;
+    else zoneMinutes7d.z5++;
+  }
+
   const vo2Max = Math.round(15.3 * (hrMax / Math.max(38, rhrEff)) * 10) / 10;
 
   // ---------- Prediction Engine (Riegel Race Predictor) ----------
@@ -402,6 +425,7 @@ function handleAnalytics(q) {
       rhr: rhrEff,
       karvonenZones,
       zoneMinutes,
+      zoneMinutes7d,
       atl7d: load7,
       ctl28d: load28WeeklyAvg,
       tsb,
@@ -413,6 +437,8 @@ function handleAnalytics(q) {
       t10k: fmtTime(pred10k),
       t15k: fmtTime(pred15k),
       tHalf: fmtTime(predHalf),
+      t10kSec: pred10k,
+      tHalfSec: predHalf,
       tMarathon: fmtTime(predMarathon),
     },
     events,
