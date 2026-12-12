@@ -102,6 +102,8 @@ function vo2maxPercentile({ vo2max, sex, age }) {
   const p = interp(vo2max, table, FRIEND_PCT);
   return {
     percentile: p == null ? null : Math.round(p * 10) / 10,
+    direction: 'higher_is_better',
+    label: p == null ? null : 'Higher than this share of peers',
     basis: `FRIEND 2015, ${sex === 'female' ? 'women' : 'men'} ${band}`,
     ref: 'Kaminsky 2015, Mayo Clin Proc 90:1515-1523 (measured CPX, US adults)',
     note: p == null ? 'Outside the published FRIEND range' : null,
@@ -129,7 +131,7 @@ function bmiLocal(bmi) {
       percentile: null,
       basis: 'NHMS 2023 (Malaysia)',
       ref: 'Institute for Public Health, NHMS 2023 NCD report',
-      note: `BMI below 25: 45.6 % of Malaysian adults are also below 25 (overweight ${NHMS23.overweightPct} %, obese ${NHMS23.obesityPct} %)`,
+      note: `BMI below 25: 45.6 % of Malaysian adults are also below 25, most in the normal 18.5-24.9 band (overweight ${NHMS23.overweightPct} %, obese ${NHMS23.obesityPct} %)`,
     };
   }
   if (bmi < 30) {
@@ -171,10 +173,15 @@ function speedPercentile({ seconds, distance, sex }) {
       note: 'Needs a male/female split for 5k, 10k or hm',
     };
   }
-  // Faster time => higher percentile, so invert the anchor order.
-  const p = interp(seconds, rows, RUNREPEAT_PCT);
+  // RunRepeat's rank runs 1st = fastest, the opposite of FRIEND's
+  // "higher = fitter". Report the share of finishers you beat so every row
+  // points the same way: 100 - rank.
+  const rank = interp(seconds, rows, RUNREPEAT_PCT);
+  const p = rank == null ? null : 100 - rank;
   return {
     percentile: p == null ? null : Math.round(p * 10) / 10,
+    direction: 'higher_is_better',
+    label: p == null ? null : 'Faster than this share of finishers',
     basis: `RunRepeat, ${sex === 'female' ? 'women' : 'men'}`,
     ref: 'RunRepeat finish-time deciles (35M race results, 28,000+ races)',
     note:

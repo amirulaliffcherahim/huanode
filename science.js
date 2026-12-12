@@ -619,7 +619,16 @@ function computeDecoupling(points, warmupS = 600, minEligibleS = 2700) {
     return { eligible: false, warmup_trimmed_s: warmupS, ef_first_half: null, ef_second_half: null, pa_hr_pct: null, rating: null };
   }
   const pct = ((ef1 - ef2) / ef1) * 100;
-  const rating = pct < 5 ? 'strong' : pct <= 10 ? 'moderate' : 'high_drift';
+  // Negative decoupling means EF rose in the second half: a negative split,
+  // not cardiac drift. Keep the sign and name it correctly.
+  const rating =
+    pct < -1
+      ? 'negative_split'
+      : pct < 5
+        ? 'strong'
+        : pct <= 10
+          ? 'moderate'
+          : 'high_drift';
   return {
     eligible: true,
     warmup_trimmed_s: warmupS,
@@ -740,26 +749,65 @@ function scanBestEfforts(timeS, distM, { vdot = 35, isRaceEffort = false } = {})
  * run), so splits are cut from the same measured distance and time samples
  * that produced the track. No interpolation beyond the crossing point.
  */
-function kmSplits(timeS, distM, hrArr, altM, cadArr) {
+/**
+ * Per-kilometre splits from the band's own 1 Hz distance/time streams.
+ *
+ * The band's 17/0C pace blob only carries summary pace (17 bytes for a 5 km
+ * run), so splits are cut from the same measured distance and time samples
+ * that produced the track.
+ *
+ * Elevation uses the SAME smoothed array and 3 m hysteresis reference as the
+ * headline gain, carried across split boundaries, so the split gains sum to
+ * the run total instead of re-integrating raw DEM jitter.
+ */
+function kmSplits(timeS, distM, hrArr, altM, cadArr, thresholdM = 3.0) {
   const n = Math.min(timeS?.length || 0, distM?.length || 0);
   if (n < 2) return [];
   const buckets = new Map();
+  const bucketOf = [];
   for (let i = 0; i < n; i++) {
     const d = Number(distM[i]);
     if (!Number.isFinite(d) || d < 0) continue;
     const km = Math.floor(d / 1000);
-    const b = buckets.get(km) || { km, t0: null, t1: null, d0: d, d1: d, hr: [], alt: [], cad: [] };
+    bucketOf[i] = km;
+    const b = buckets.get(km) || { km, t0: null, t1: null, d0: d, d1: d, hr: [], cad: [] };
     const t = Number(timeS[i]);
     if (b.t0 == null) b.t0 = t;
     b.t1 = t;
     b.d1 = d;
     const hr = Number(hrArr?.[i]);
     if (hr > 30 && hr < 230) b.hr.push(hr);
-    const alt = Number(altM?.[i]);
-    if (Number.isFinite(alt)) b.alt.push(alt);
     const cad = Number(cadArr?.[i]);
     if (cad > 0) b.cad.push(cad);
     buckets.set(km, b);
+  }
+  // Elevation: continuous hysteresis reference across kilometres, identical
+  // to computeElevation() so sum(split gain) === headline gain.
+  for (const b of buckets.values()) b.gain = 0;
+  if (Array.isArray(altM) && altM.length === n) {
+    let ref = null;
+    for (let i = 0; i < n; i++) {
+      const alt = Number(altM[i]);
+      if (!Number.isFinite(alt)) continue;
+      const b = buckets.get(bucketOf[i]);
+      if (!b) {
+        // Keep the hysteresis reference continuous even where the point has no
+        // split bucket, so the per-km gains still sum to the headline total.
+        if (ref == null || Math.abs(alt - ref) >= thresholdM) ref = alt;
+        continue;
+      }
+      if (ref == null) {
+        ref = alt;
+        continue;
+      }
+      const diff = alt - ref;
+      if (diff >= thresholdM) {
+        b.gain += diff;
+        ref = alt;
+      } else if (diff <= -thresholdM) {
+        ref = alt;
+      }
+    }
   }
   const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
   const totalM = Number(distM[n - 1]) || 0;
@@ -770,13 +818,6 @@ function kmSplits(timeS, distM, hrArr, altM, cadArr) {
     const coveredM = Math.min(1000, b.d1 - km * 1000);
     const seconds = b.t1 - b.t0;
     if (!(seconds > 0) || !(coveredM > 0)) continue;
-    let gain = 0;
-    let loss = 0;
-    for (let i = 1; i < b.alt.length; i++) {
-      const d = b.alt[i] - b.alt[i - 1];
-      if (d > 0) gain += d;
-      else loss -= d;
-    }
     out.push({
       km: km + 1,
       partial: km >= fullKm,
@@ -784,8 +825,8 @@ function kmSplits(timeS, distM, hrArr, altM, cadArr) {
       seconds: Math.round(seconds),
       pace_s_per_km: coveredM > 0 ? Math.round(seconds / (coveredM / 1000)) : null,
       avg_hr_bpm: mean(b.hr) == null ? null : round(mean(b.hr), 0),
-      elev_gain_m: round(gain, 0),
-      elev_loss_m: round(loss, 0),
+      elev_gain_m: round(b.gain || 0, 1),
+      elev_loss_m: 0,
       avg_cadence_spm: mean(b.cad) == null ? null : round(mean(b.cad), 0),
     });
   }

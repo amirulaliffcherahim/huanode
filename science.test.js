@@ -154,3 +154,18 @@ test('kmSplits cuts at kilometre boundaries and flags the partial tail', () => {
   assert.strictEqual(out[2].partial, false);
   assert.strictEqual(S.kmSplits([], [], [], [], []).length, 0);
 });
+
+test('split elevation gain sums to the headline gain', () => {
+  const t = [];
+  const d = [];
+  const alt = [];
+  for (let i = 0; i < 400; i++) {
+    t.push(i);
+    d.push(i * 15);
+    alt.push(80 + Math.sin(i / 9) * 7 + (i % 13) * 0.1);
+  }
+  const e = S.computeElevation(alt, 3);
+  const splits = S.kmSplits(t, d, [], e.smoothed_alt, [], 3);
+  const sum = splits.reduce((a, x) => a + x.elev_gain_m, 0);
+  assert.ok(Math.abs(sum - e.elev_gain_m) < 0.5, sum + ' vs ' + e.elev_gain_m);
+});

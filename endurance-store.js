@@ -459,10 +459,15 @@ async function buildWorkoutIndex(device = 'default') {
     // Band-computed zone time (17/08 tags 0x50-0x5A). The band reports which
     // zone model it used by magnitude: s/km bounds exceed 300, bpm do not.
     if (Array.isArray(b.zoneBounds) && Array.isArray(b.zoneSeconds)) {
+      const zoneSum = b.zoneSeconds.reduce((a, v) => a + Number(v), 0);
       entry.band_zones = {
         mode: b.zoneBounds.some((v) => Number(v) > 300) ? 'pace' : 'bpm',
         bounds: b.zoneBounds.map((v) => Number(v)),
         seconds: b.zoneSeconds.map((v) => Number(v)),
+        // Zones 1-5 close before the slowest bound, so a slow run leaves a
+        // large remainder. Report it explicitly instead of dropping it.
+        below_z1_s: Math.max(0, durS - zoneSum),
+        total_s: durS,
       };
     }
   }
@@ -661,7 +666,7 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
 
   // Per-km splits straight from the measured time/distance stream. 17/0C
   // only carries a 17-byte summary, so it cannot supply per-km detail.
-  const splits = S.kmSplits(timeS, distM, hrArr, altM, cadArr);
+  const splits = S.kmSplits(timeS, distM, hrArr, elev.smoothed_alt, cadArr, 3.0);
 
   // Build aligned points for GAP, decoupling, and downsampled scrub_series
   const heatPenPct = weather?.heat_penalty_pct || 0;
