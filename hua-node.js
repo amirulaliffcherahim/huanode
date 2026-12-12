@@ -319,7 +319,8 @@ const server = http.createServer((req, res) => {
       (u.pathname.startsWith('/api/workouts/') &&
        u.pathname !== '/api/workouts/annotate' &&
        !u.pathname.startsWith('/api/workouts/fit/')) ||
-      u.pathname === '/api/events') {
+      u.pathname === '/api/events' ||
+      u.pathname.startsWith('/api/calendar')) {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
     if (req.method === 'POST') {
       return store.readBody(req, (err, body) => {
@@ -331,6 +332,20 @@ const server = http.createServer((req, res) => {
             case '/api/workouts/plans': return store.json(res, 200, queue.handlePlanPost(body));
             case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulePost(body));
             case '/api/events': return store.json(res, 200, queue.handleEventPost(body));
+            case '/api/calendar/mark': {
+              const date = String(body.date || '');
+              if (!new RegExp('^[0-9]{4}-[0-9]{2}-[0-9]{2}$').test(date)) {
+                return store.json(res, 400, { error: 'date must be YYYY-MM-DD' });
+              }
+              const mark = {
+                date,
+                ran: body.ran === true ? true : body.ran === false ? false : null,
+                note: body.note != null ? String(body.note).slice(0, 500) : null,
+                updatedAt: Math.floor(Date.now() / 1000),
+              };
+              store.append('calendar_marks', body.device || 'default', [mark]);
+              return store.json(res, 200, { mark });
+            }
             default: return store.json(res, 404, { error: 'unknown endpoint' });
           }
         } catch (e) {
@@ -344,6 +359,37 @@ const server = http.createServer((req, res) => {
       case '/api/workouts/plans': return store.json(res, 200, queue.handlePlansGet(u.searchParams));
       case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulesGet(u.searchParams));
       case '/api/events': return store.json(res, 200, queue.handleEventsGet(u.searchParams));
+      case '/api/calendar': {
+        const from = u.searchParams.get('from') || '';
+        const to = u.searchParams.get('to') || '';
+        const dev = u.searchParams.get('device') || 'default';
+        return endurance.buildWorkoutIndex(dev).then((idx) => {
+          const inRange = (d) => d && (!from || d >= from) && (!to || d <= to);
+          const runs = Object.entries(idx.workouts)
+            .map(([id, w]) => ({
+              id,
+              date: w.local_date || '',
+              title: w.summary?.title || w.sport_raw || 'Run',
+              sport: w.sport_family || '',
+              distance_m: w.summary?.distance_m ?? 0,
+              moving_s: w.summary?.moving_s ?? 0,
+              source: w.sources?.strava ? 'strava' : 'band',
+            }))
+            .filter((r) => r.sport === 'run' && inRange(r.date));
+          const marks = store
+            .dedupeBy(store.readAll('calendar_marks', dev), (m) => m.date)
+            .filter((m) => inRange(m.date));
+          return store.json(res, 200, {
+            from,
+            to,
+            runs,
+            marks,
+            events: queue.handleEventsGet(u.searchParams).events.filter((e) => inRange(e.date)),
+            plans: queue.handlePlansGet(u.searchParams).plans,
+            schedules: queue.handleSchedulesGet(u.searchParams).schedules,
+          });
+        }).catch((e) => store.json(res, 500, { error: e.message }));
+      }
       default: return store.json(res, 404, { error: 'unknown endpoint' });
     }
   }
