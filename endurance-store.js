@@ -456,6 +456,15 @@ async function buildWorkoutIndex(device = 'default') {
     if (entry.summary.avg_cadence_spm == null && derivedCadence != null) {
       entry.summary.avg_cadence_spm = derivedCadence;
     }
+    // Band-computed zone time (17/08 tags 0x50-0x5A). The band reports which
+    // zone model it used by magnitude: s/km bounds exceed 300, bpm do not.
+    if (Array.isArray(b.zoneBounds) && Array.isArray(b.zoneSeconds)) {
+      entry.band_zones = {
+        mode: b.zoneBounds.some((v) => Number(v) > 300) ? 'pace' : 'bpm',
+        bounds: b.zoneBounds.map((v) => Number(v)),
+        seconds: b.zoneSeconds.map((v) => Number(v)),
+      };
+    }
   }
 
   const out = {
@@ -649,6 +658,10 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
     ? S.computeElevation(altM, 3.0)
     : { elev_gain_m: entry.summary.elev_gain_m || 0, elev_loss_m: 0, smoothed_alt: [] };
   const cadLock = S.detectCadenceLock(timeS, hrArr, cadArr);
+
+  // Per-km splits straight from the measured time/distance stream. 17/0C
+  // only carries a 17-byte summary, so it cannot supply per-km detail.
+  const splits = S.kmSplits(timeS, distM, hrArr, altM, cadArr);
 
   // Build aligned points for GAP, decoupling, and downsampled scrub_series
   const heatPenPct = weather?.heat_penalty_pct || 0;
@@ -870,6 +883,8 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       max_hr_bpm: maxHr != null ? Math.round(maxHr) : null,
       avg_hrr_pct: avgHr != null ? S.round(((avgHr - rhr) / hrrSpan) * 100, 1) : null,
       avg_cadence_spm: entry.summary.avg_cadence_spm ?? null,
+      band_zones: entry.band_zones || null,
+      splits,
     },
     load: {
       trimp,

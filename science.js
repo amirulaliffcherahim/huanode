@@ -734,6 +734,64 @@ function scanBestEfforts(timeS, distM, { vdot = 35, isRaceEffort = false } = {})
  * averaged and reported as a nocturnal minimum (that produced 71 bpm while the
  * band's own daily resting HR read 58). Returns null instead of guessing.
  */
+/** Per-kilometre splits from the band's own 1 Hz distance/time streams. */
+/**
+ * The band's 17/0C pace blob only carries summary pace (17 bytes for a 5 km
+ * run), so splits are cut from the same measured distance and time samples
+ * that produced the track. No interpolation beyond the crossing point.
+ */
+function kmSplits(timeS, distM, hrArr, altM, cadArr) {
+  const n = Math.min(timeS?.length || 0, distM?.length || 0);
+  if (n < 2) return [];
+  const buckets = new Map();
+  for (let i = 0; i < n; i++) {
+    const d = Number(distM[i]);
+    if (!Number.isFinite(d) || d < 0) continue;
+    const km = Math.floor(d / 1000);
+    const b = buckets.get(km) || { km, t0: null, t1: null, d0: d, d1: d, hr: [], alt: [], cad: [] };
+    const t = Number(timeS[i]);
+    if (b.t0 == null) b.t0 = t;
+    b.t1 = t;
+    b.d1 = d;
+    const hr = Number(hrArr?.[i]);
+    if (hr > 30 && hr < 230) b.hr.push(hr);
+    const alt = Number(altM?.[i]);
+    if (Number.isFinite(alt)) b.alt.push(alt);
+    const cad = Number(cadArr?.[i]);
+    if (cad > 0) b.cad.push(cad);
+    buckets.set(km, b);
+  }
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const totalM = Number(distM[n - 1]) || 0;
+  const fullKm = Math.floor(totalM / 1000);
+  const out = [];
+  for (const km of [...buckets.keys()].sort((a, b) => a - b)) {
+    const b = buckets.get(km);
+    const coveredM = Math.min(1000, b.d1 - km * 1000);
+    const seconds = b.t1 - b.t0;
+    if (!(seconds > 0) || !(coveredM > 0)) continue;
+    let gain = 0;
+    let loss = 0;
+    for (let i = 1; i < b.alt.length; i++) {
+      const d = b.alt[i] - b.alt[i - 1];
+      if (d > 0) gain += d;
+      else loss -= d;
+    }
+    out.push({
+      km: km + 1,
+      partial: km >= fullKm,
+      distance_m: Math.round(coveredM),
+      seconds: Math.round(seconds),
+      pace_s_per_km: coveredM > 0 ? Math.round(seconds / (coveredM / 1000)) : null,
+      avg_hr_bpm: mean(b.hr) == null ? null : round(mean(b.hr), 0),
+      elev_gain_m: round(gain, 0),
+      elev_loss_m: round(loss, 0),
+      avg_cadence_spm: mean(b.cad) == null ? null : round(mean(b.cad), 0),
+    });
+  }
+  return out;
+}
+
 function nocturnalRhr(sleepSamples) {
   const pts = (sleepSamples || [])
     .filter((x) => x.hr > 30 && x.hr < 130 && Number.isFinite(x.ts))
@@ -1168,6 +1226,7 @@ module.exports = {
   computeTrimp,
   computePmcSeries,
   computeDecoupling,
+  kmSplits,
   scanBestEfforts,
   nocturnalRhr,
   sleepRegularityIndex,

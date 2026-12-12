@@ -449,6 +449,14 @@ function handleWorkouts(body) {
     workoutLoad: w.workoutLoad ?? null,
     aerobicEffect: w.aerobicEffect ?? null,
     recoveryTime: w.recoveryTime ?? null,
+    zoneBounds:
+      Array.isArray(w.zoneBounds) && w.zoneBounds.length
+        ? w.zoneBounds.map((v) => Number(v))
+        : null,
+    zoneSeconds:
+      Array.isArray(w.zoneSeconds) && w.zoneSeconds.length
+        ? w.zoneSeconds.map((v) => Number(v))
+        : null,
     track: Array.isArray(w.track) ? w.track : [],
   }));
   // Deduplicate on write. The app re-uploads every summary on each sync, so
@@ -463,9 +471,11 @@ function handleWorkouts(body) {
     const key = keyOf(rec.number || rec.startTime, rec.startTime);
     const len = Number(rec.track_len || 0);
     const rich = Number(rec.rich_n || 0);
+    const zones = Array.isArray(rec.zoneSeconds) && rec.zoneSeconds.length ? 1 : 0;
     const prev = best.get(key);
     if (!prev || len > prev.trackLen || rich > (prev.richN || 0)) {
       best.set(key, {
+        hasZones: zones || (prev ? prev.hasZones : 0),
         trackLen: Math.max(len, prev ? prev.trackLen : 0),
         richN: Math.max(rich, prev ? prev.richN || 0 : 0),
       });
@@ -491,12 +501,18 @@ function handleWorkouts(body) {
         )
       : 0;
     const isNew = !stored;
+    // Zone arrays arrived after the first syncs; a row that carries them is an
+    // upgrade even when its track is unchanged.
+    const hasZones = Array.isArray(r.zoneSeconds) && r.zoneSeconds.length ? 1 : 0;
     const isUpgrade = stored &&
-      (r.track.length > stored.trackLen || rich > (stored.richN || 0));
+      (r.track.length > stored.trackLen ||
+        rich > (stored.richN || 0) ||
+        (hasZones && !(stored.hasZones || 0)));
     if (!isNew && !isUpgrade) continue;
 
     accepted.push(r);
     acceptedKeys.set(key, {
+      hasZones: hasZones || (stored ? stored.hasZones || 0 : 0),
       trackLen: Math.max(r.track.length, stored ? stored.trackLen : 0),
       richN: Math.max(rich, stored ? stored.richN || 0 : 0),
     });

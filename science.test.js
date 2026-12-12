@@ -134,3 +134,23 @@ test('Plews 7d ln(rMSSD) + CV% and 4-driver Readiness rebalance when HRV present
 });
 
 console.log(`ALL ${passed} SCIENCE TESTS PASSED!`);
+
+test('kmSplits cuts at kilometre boundaries and flags the partial tail', () => {
+  // 5 m per second for 600 s = 3 km, one point per 5 s.
+  const t = [];
+  const d = [];
+  const hr = [];
+  for (let i = 0; i <= 120; i++) {
+    t.push(i * 5);
+    d.push(i * 25);
+    hr.push(150);
+  }
+  const out = S.kmSplits(t, d, hr, [], []);
+  assert.strictEqual(out.length, 3);
+  assert.deepStrictEqual(out.map((x) => x.km), [1, 2, 3]);
+  assert.ok(out.every((x) => x.pace_s_per_km === 200));
+  // Boundary points start the next bucket, so each split covers one sample less.
+  assert.ok(out.every((x) => x.distance_m > 900 && x.distance_m <= 1000));
+  assert.strictEqual(out[2].partial, false);
+  assert.strictEqual(S.kmSplits([], [], [], [], []).length, 0);
+});
