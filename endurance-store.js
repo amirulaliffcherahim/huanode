@@ -15,6 +15,7 @@ const https = require('https');
 const healthStore = require('./health-store');
 const stravaStore = require('./strava-store');
 const S = require('./science');
+const elevationFill = require('./elevation');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const META_DIR = path.join(DATA_DIR, 'meta');
@@ -537,6 +538,7 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
   let timeS = [];
   let distM = [];
   let altM = [];
+  let altSource = 'band';
   let hrArr = [];
   let cadArr = [];
   let latlng = [];
@@ -604,6 +606,20 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
             eversion: p.eversion ?? null,
           });
         }
+      }
+    }
+
+    // The band records no altitude for run workouts, so fill it from SRTM
+    // terrain instead of inventing numbers. Source is recorded in summary.
+    if (altM.length && altM.every((v) => v == null) && latlng.length) {
+      try {
+        const filled = await elevationFill.fillAlt(latlng);
+        if (filled.some((v) => v != null)) {
+          altM = filled;
+          altSource = elevationFill.SOURCE;
+        }
+      } catch (e) {
+        // Leave altM empty rather than fabricate a profile.
       }
     }
   }
@@ -842,6 +858,7 @@ async function analyzeRun(canonicalId, { force = false, device = 'default' } = {
       moving_s: movingS,
       elapsed_s: elapsedS,
       elev_gain_m: elev.elev_gain_m,
+      elev_source: elev.elev_gain_m > 0 ? altSource : null,
       elev_loss_m: elev.elev_loss_m,
       avg_speed_mps: S.round(avgSpeedMps, 3),
       avg_pace_sec_per_km: avgSpeedMps > 0 ? S.round(1000 / avgSpeedMps, 1) : null,
