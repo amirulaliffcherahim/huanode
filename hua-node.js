@@ -286,7 +286,27 @@ const server = http.createServer((req, res) => {
       case '/api/health/hrv': return store.json(res, 200, store.handleHrvGet(u.searchParams));
       case '/api/health/state': return store.json(res, 200, store.handleState(u.searchParams));
       case '/api/health/summary': return store.json(res, 200, store.handleSummary(u.searchParams));
-      case '/api/health/analytics': return store.json(res, 200, analytics.handleAnalytics(u.searchParams));
+      case '/api/health/analytics': {
+        const dev = u.searchParams.get('device') || 'default';
+        // Same predictor as /api/analytics/pmc so the two endpoints cannot
+        // disagree about race times.
+        return endurance
+          .getPmcResponse(30, dev)
+          .then((pmc) => {
+            const f = (pmc.latest_day && pmc.latest_day.fitness) || {};
+            return store.json(
+              res,
+              200,
+              analytics.handleAnalytics(u.searchParams, {
+                vdot: f.vdot_current,
+                predictions: f.predictions_s || null,
+              }),
+            );
+          })
+          .catch(() =>
+            store.json(res, 200, analytics.handleAnalytics(u.searchParams)),
+          );
+      }
       case '/api/health/export': {
         const out = store.handleExport(u.searchParams);
         if (out.error) return store.json(res, 400, out);
@@ -376,6 +396,17 @@ const server = http.createServer((req, res) => {
               source: w.sources?.strava ? 'strava' : 'band',
             }))
             .filter((r) => r.sport === 'run' && inRange(r.date));
+          // Soreness / pain logs attach to a workout, so project them onto
+          // the workout's local date for the calendar.
+          const anns = endurance.getAnnotations().annotations || {};
+          const pain = Object.entries(anns)
+            .map(([id, a]) => ({
+              id,
+              date: idx.workouts[id]?.local_date || '',
+              site: a?.pain_site || null,
+              soreness: a?.soreness ?? null,
+            }))
+            .filter((x) => x.date && inRange(x.date) && (x.site || x.soreness != null));
           const marks = store
             .dedupeBy(store.readAll('calendar_marks', dev), (m) => m.date)
             .filter((m) => inRange(m.date));
@@ -384,6 +415,7 @@ const server = http.createServer((req, res) => {
             to,
             runs,
             marks,
+            pain,
             events: queue.handleEventsGet(u.searchParams).events.filter((e) => inRange(e.date)),
             plans: queue.handlePlansGet(u.searchParams).plans,
             schedules: queue.handleSchedulesGet(u.searchParams).schedules,

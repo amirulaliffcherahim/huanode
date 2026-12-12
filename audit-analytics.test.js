@@ -37,3 +37,15 @@ for (const d of series) {
 }
 
 console.log('ALL ANALYTICS AUDIT TESTS PASSED!');
+
+// 4. /api/health/analytics must accept the PMC predictions so both endpoints
+//    cannot disagree about race times (the 1:40 vs 2:19 half split).
+const analytics = require('./analytics');
+const withPmc = analytics.handleAnalytics(
+  new URLSearchParams({ device: '__test__', days: '30' }),
+  { vdot: 30.5, predictions: { '5k': 1816, '10k': 3776, '15k': 5820, hm: 8362, fm: 17162 } },
+);
+assert.strictEqual(withPmc.predictions.tHalfSec, 8362);
+assert.strictEqual(withPmc.predictions.tHalf, '2:19:22');
+assert.strictEqual(withPmc.predictions.t5k, '30:16');
+console.log('analytics-predictions: ok');

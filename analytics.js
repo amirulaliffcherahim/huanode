@@ -8,6 +8,7 @@
 'use strict';
 
 const store = require('./health-store');
+const S = require('./science');
 
 function avg(arr) {
   if (!arr.length) return null;
@@ -22,7 +23,7 @@ const TZ_OFFSET_S = 8 * 3600;
 const localDay = (ts) =>
   new Date((Number(ts) + TZ_OFFSET_S) * 1000).toISOString().slice(0, 10);
 
-function handleAnalytics(q) {
+function handleAnalytics(q, opts = {}) {
   const device = q.get('device') || 'default';
   const days = clamp(Number(q.get('days') || 30), 7, 90);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -246,19 +247,29 @@ function handleAnalytics(q) {
 
   const vo2Max = Math.round(15.3 * (hrMax / Math.max(38, rhrEff)) * 10) / 10;
 
-  // ---------- Prediction Engine (Riegel Race Predictor) ----------
-  let baseDistM = 5000;
-  let baseSec = Math.round(5000 / Math.max(1.8, (vo2Max - 4.6) / 12.2));
-  for (const w of workouts) {
-    if ((w.distance || 0) >= 500 && (w.duration || 0) > 60 && (w.type === 1 || w.type === 4 || w.type === 13)) {
-      const spd = w.distance / w.duration;
-      if (spd > baseDistM / baseSec) {
-        baseDistM = w.distance;
-        baseSec = w.duration;
+  // ---------- Race predictions ----------
+  // One model only: run-calibrated VDOT (science.predictRaces) or the PMC
+  // predictions when the caller passes them. The old best-workout-speed base
+  // could claim a 1:40 half while PMC said 2:19 for the same athlete.
+  let preds = opts.predictions && opts.predictions['5k'] ? opts.predictions : null;
+  if (!preds) {
+    let vdot = opts.vdot;
+    if (!vdot) {
+      try {
+        vdot = require('./endurance-store').getProfile().vdot.current_vdot;
+      } catch (_) {
+        vdot = null;
       }
     }
+    const set = S.predictRaces({ vdot: vdot || 30.8 });
+    preds = {
+      '5k': set.times['5k'].seconds,
+      '10k': set.times['10k'].seconds,
+      '15k': set.times['15k'].seconds,
+      hm: set.times.hm.seconds,
+      fm: set.times.m.seconds,
+    };
   }
-  const predictSec = (targetM) => Math.round(baseSec * Math.pow(targetM / baseDistM, 1.06));
   const fmtTime = (sec) => {
     const h = Math.floor(sec / 3600);
     const m = Math.floor((sec % 3600) / 60);
@@ -267,11 +278,13 @@ function handleAnalytics(q) {
       ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
       : `${m}:${String(s).padStart(2, '0')}`;
   };
-  const pred5k = predictSec(5000);
-  const pred10k = predictSec(10000);
-  const pred15k = predictSec(15000);
-  const predHalf = predictSec(21097);
-  const predMarathon = predictSec(42195);
+  const pred5k = preds['5k'];
+  const pred10k = preds['10k'];
+  const pred15k = preds['15k'];
+  const predHalf = preds.hm;
+  const predMarathon = preds.fm;
+  // Event ETA uses the same 5K anchor and Riegel 1.06.
+  const predictSec = (targetM) => Math.round(pred5k * Math.pow(targetM / 5000, 1.06));
 
   // ---------- Upcoming Events ----------
   const eventsRaw = store.dedupeBy(store.readAll('events', device), (e) => e.id);
