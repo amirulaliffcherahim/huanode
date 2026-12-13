@@ -130,12 +130,25 @@ function handleSchedulesGet(q) {
 function handleEventPost(body) {
   const device = body.device || 'default';
   const id = body.id || crypto.randomUUID();
+  const distanceKm = Number(body.distanceKm ?? body.distance_km ?? 10);
+  const targetRaw =
+    body.target_time_s != null
+      ? Number(body.target_time_s)
+      : body.targetMin != null
+        ? Math.round(Number(body.targetMin) * 60)
+        : null;
+  const targetTimeS = targetRaw && targetRaw > 0 ? Math.round(targetRaw) : null;
+  const priority =
+    body.priority === 'B' || body.priority === 'C' ? body.priority : 'A';
   const ev = {
     id,
     name: String(body.name || 'Race Event'),
     date: String(body.date || new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10)),
-    distanceKm: Number(body.distanceKm ?? 10),
-    targetMin: body.targetMin != null ? Number(body.targetMin) : null,
+    distanceKm,
+    // `targetMin` stays for older app builds; seconds is the canonical field.
+    targetMin: targetTimeS != null ? targetTimeS / 60 : null,
+    target_time_s: targetTimeS,
+    priority,
     deleted: body.deleted === true,
     updatedAt: Math.floor(Date.now() / 1000),
   };

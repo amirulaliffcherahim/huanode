@@ -258,6 +258,49 @@ function validatePlan(plan, env, prefs, weekStart) {
   if (fullRest < minRest) {
     errors.push(`needs ${minRest} full rest day(s), has ${fullRest}`);
   }
+  // Lower-body strength is dropped in taper/race/recovery weeks; the only
+  // strength block this planner has is heavy, so none may appear.
+  if (env.lower_body_strength === 'drop' && calisthenics > 0) {
+    errors.push('heavy lower-body strength is not allowed in this block phase');
+  }
+  // Race week: race day exact, training around it capped and strength-free.
+  if (env.race && env.block_phase === 'race_week') {
+    const raceDate = env.race.date;
+    const raceDay = days.find((d) => d.date === raceDate);
+    const raceSession = raceDay?.sessions.find((x) => x.intensity === 'race');
+    if (!raceSession) {
+      errors.push(`${raceDate}: race day must carry intensity "race"`);
+    } else if (
+      env.race.distance_km &&
+      Math.abs(Number(raceSession.distance_km) - Number(env.race.distance_km)) > 0.05
+    ) {
+      errors.push(
+        `${raceDate}: race distance ${raceSession.distance_km} km must equal the event ${env.race.distance_km} km`,
+      );
+    }
+    if (env.non_race_km_cap != null) {
+      const trainKm = days.reduce(
+        (n, d) =>
+          n +
+          (d.sessions || [])
+            .filter((x) => x.type === 'run' && x.intensity !== 'race')
+            .reduce((m, x) => m + (Number(x.distance_km) || 0), 0),
+        0,
+      );
+      if (trainKm > env.non_race_km_cap + 0.01) {
+        errors.push(
+          `race week training km ${trainKm.toFixed(1)} exceeds ${env.non_race_km_cap} km cap`,
+        );
+      }
+    }
+    const idx = days.findIndex((d) => d.date === raceDate);
+    if (idx > 0) {
+      const before = days[idx - 1];
+      if (before.sessions.some((x) => x.type === 'calisthenics')) {
+        errors.push(`${before.date}: no strength the day before a race`);
+      }
+    }
+  }
   if (totalKm > env.max_weekly_km + 0.01) {
     errors.push(`weekly run volume ${totalKm.toFixed(1)} km exceeds cap ${env.max_weekly_km}`);
   }
@@ -430,11 +473,17 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
         intensity: 'race',
         duration_min:
           Number(race.target_min) ||
+          (Number(race.target_time_s) ? Math.round(Number(race.target_time_s) / 60) : 0) ||
           Math.round((Number(race.distance_km) || 10) * 6),
         distance_km: Number(race.distance_km) || null,
-        pace_band: race.goal_pace_sec_per_km
-          ? fmtPace(Number(race.goal_pace_sec_per_km), Number(race.goal_pace_sec_per_km))
-          : null,
+        pace_band: (() => {
+          const aim = Number(
+            race.goal_pace_sec_per_km ||
+              race.aimed_pace_s_km ||
+              race.predicted_pace_s_km,
+          );
+          return aim ? fmtPace(aim, aim) : null;
+        })(),
         details: 'Race day: run the goal you entered, no extra volume before or after',
         rationale: 'Race day is the one hard run; everything else supports it.',
         evidence_ref: 'Seiler 2010',
@@ -679,6 +728,13 @@ function buildMessages(ctx, env, prefs, violations) {
       days_to_race: ctx.daysToRace,
       events: ctx.events || [],
       last_week: ctx.lastWeek || null,
+      block_phase: ctx.block_phase || 'base',
+      target_event: ctx.target_event || null,
+      future_events: ctx.future_events || [],
+      previous_month: ctx.previous_month || null,
+      current_week: ctx.current_week || null,
+      aimed_race_pace: ctx.aimed_race_pace || null,
+      lower_body_strength: env.lower_body_strength || 'progression',
     },
     preferences: prefs,
     custom_rule: String(prefs.custom_rule || '').slice(0, 160) || null,
@@ -786,6 +842,11 @@ async function generate(device, opts = {}) {
     if (reasons.length) plan.clamp_reasons = reasons;
   }
 
+  plan.block_phase = ctx.block_phase || 'base';
+  plan.target_event = ctx.target_event || null;
+  plan.aimed_race_pace = ctx.aimed_race_pace || null;
+  plan.lower_body_strength = env.lower_body_strength || 'progression';
+
   const record = {
     week_start: weekStart,
     status: 'draft',
@@ -793,6 +854,15 @@ async function generate(device, opts = {}) {
     created_at: Math.floor(Date.now() / 1000),
     plan,
     envelope: env,
+    periodization: {
+      block_phase: ctx.block_phase || 'base',
+      target_event: ctx.target_event || null,
+      aimed_race_pace: ctx.aimed_race_pace || null,
+      previous_month: ctx.previous_month || null,
+      current_week: ctx.current_week || null,
+      future_events: ctx.future_events || [],
+      lower_body_strength: env.lower_body_strength || 'progression',
+    },
     context: {
       vdot: ctx.vdot,
       tsb: ctx.tsb,

@@ -55,6 +55,52 @@ test('session done persists session_id and is exported to the calendar route', (
   assert.strictEqual(rows[0].session_id, sid);
 });
 
+test('calendar events carry aimed pace and default/MAC parity', () => {
+  const { enrichEvent } = require('./science');
+  store.append('events', MAC, [
+    {
+      id: 'ev-twincity',
+      name: 'Twincity',
+      date: '2027-01-24',
+      distanceKm: 21.1,
+      targetMin: 140,
+      target_time_s: 8400,
+      priority: 'A',
+      deleted: false,
+      updatedAt: 1,
+    },
+    {
+      id: 'ev-score',
+      name: 'Score',
+      date: '2027-06-13',
+      distanceKm: 21.1,
+      priority: 'B',
+      deleted: false,
+      updatedAt: 2,
+    },
+  ]);
+  // Same resolution and enrichment the /api/calendar route uses.
+  const read = (raw) => {
+    const dev = store.resolveDevice('workouts', raw || 'default');
+    return store
+      .dedupeBy(store.readAll('events', dev), (e) => e.id)
+      .filter((e) => !e.deleted)
+      .sort((a, b) => (a.date < b.date ? -1 : 1))
+      .map((e) => enrichEvent(e, 30.8));
+  };
+  const viaDefault = read('default');
+  const viaMac = read(MAC);
+  assert.deepStrictEqual(viaDefault, viaMac);
+  assert.strictEqual(viaDefault.length, 2);
+  assert.strictEqual(viaDefault[0].name, 'Twincity');
+  assert.strictEqual(viaDefault[0].aimed_pace_s_km, 398);
+  assert.strictEqual(viaDefault[0].priority, 'A');
+  assert.ok(viaDefault[0].predicted_time_s > 0);
+  assert.strictEqual(viaDefault[1].priority, 'B');
+  assert.strictEqual(viaDefault[1].aimed_pace_s_km, null);
+  assert.ok(viaDefault[1].predicted_pace_s_km > 0);
+});
+
 test('calendar reads agree for device=default and the MAC bucket', () => {
   // Same resolution the /api/calendar + /api/planner routes use.
   const read = (raw) => {

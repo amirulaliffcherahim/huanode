@@ -102,9 +102,11 @@ async function buildContext(device, opts = {}) {
     const km = Number(e.distanceKm) || null;
     const targetMin = e.targetMin != null ? Number(e.targetMin) : null;
     return {
+      id: e.id,
       name: e.name || 'Race',
       date: e.date,
       distance_km: km,
+      priority: e.priority === 'B' || e.priority === 'C' ? e.priority : 'A',
       target_min: targetMin,
       goal_pace_sec_per_km:
         targetMin && km ? Math.round((targetMin * 60) / km) : null,
@@ -165,9 +167,154 @@ async function buildContext(device, opts = {}) {
     safeMaxKm = null;
   }
 
+  const weekStartIso = opts.weekStart || nextMonday();
+  const todayIso = isoDate(today);
+  const futureEvents = events
+    .filter((e) => e.date >= todayIso)
+    .slice(0, 12)
+    .map((e) => {
+      const en = science.enrichEvent(e, vdot);
+      const daysOut = daysBetween(weekStartIso, en.date);
+      return { ...en, days_out: daysOut, weeks_out: Math.ceil(daysOut / 7) };
+    })
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
+  const periodization = blockPhase(weekStartIso, futureEvents);
+
+  // --- Horizon 1: previous month (macro durability) -------------------------
+  const weekKm = (startIso) => {
+    const endIso = isoDate(new Date(Date.parse(startIso + 'T00:00:00Z') + 6 * 86400000));
+    const rows = days.filter((d) => d.date >= startIso && d.date <= endIso);
+    return {
+      km: Math.round(rows.reduce((n, d) => n + (d.activity?.run_distance_m || 0) / 1000, 0) * 10) / 10,
+      longest: Math.round(
+        rows.reduce((m, d) => Math.max(m, (d.activity?.run_distance_m || 0) / 1000), 0) * 10,
+      ) / 10,
+    };
+  };
+  const completedWeeks = [];
+  for (let k = 4; k >= 1; k--) {
+    const start = isoDate(new Date(Date.parse(weekStartIso + 'T00:00:00Z') - k * 7 * 86400000));
+    completedWeeks.push(weekKm(start));
+  }
+  const weeklyKms = completedWeeks.map((w) => w.km);
+  const fourWeekAvgKm =
+    Math.round((weeklyKms.reduce((a, b) => a + b, 0) / 4) * 10) / 10;
+  const fourWeekLongestKm = Math.max(0, ...completedWeeks.map((w) => w.longest));
+  const ctlNow = latest.pmc?.run_ctl ?? null;
+  const ctl28Ago =
+    days.length >= 29 ? days[days.length - 29]?.pmc?.run_ctl ?? null : null;
+  const ctlDelta28 =
+    ctlNow != null && ctl28Ago != null
+      ? Math.round((ctlNow - ctl28Ago) * 10) / 10
+      : null;
+  const ctlTrend =
+    ctlDelta28 == null ? 'unknown' : ctlDelta28 > 1 ? 'building' : ctlDelta28 < -1 ? 'dropping' : 'flat';
+  const a30 = analytics.handleAnalytics(new URLSearchParams({ device, days: '30' }));
+  const zone30 = a30.physiology?.zoneMinutes || {};
+  const zoneTotal =
+    (zone30.z1 || 0) + (zone30.z2 || 0) + (zone30.z3 || 0) + (zone30.z4 || 0) + (zone30.z5 || 0);
+  const pct = (n) => (zoneTotal ? Math.round((n / zoneTotal) * 100) : null);
+  const seiler30 = {
+    easy_pct: zoneTotal ? pct((zone30.z1 || 0) + (zone30.z2 || 0)) : null,
+    mod_pct: zoneTotal ? pct(zone30.z3 || 0) : null,
+    hard_pct: zoneTotal ? pct((zone30.z4 || 0) + (zone30.z5 || 0)) : null,
+  };
+  const fourWeekStart = isoDate(
+    new Date(Date.parse(weekStartIso + 'T00:00:00Z') - 28 * 86400000),
+  );
+  const fourWeekPlanned = store
+    .readAll('planner_sessions', device)
+    .filter((r) => r.date >= fourWeekStart && r.date < weekStartIso).length;
+  const fourWeekDone = store
+    .dedupeBy(
+      store.readAll('planner_session_done', device),
+      (r) => r.session_id || r.date + '|' + r.title,
+    )
+    .filter((r) => r.done && r.date >= fourWeekStart && r.date < weekStartIso).length;
+  const painFlareDays = new Set(
+    Object.values(anns)
+      .map((a) => String(a?.updated_at || '').slice(0, 10))
+      .filter((d) => d && d >= fourWeekStart && d < weekStartIso),
+  ).size;
+  const lastThree = weeklyKms.slice(-3);
+  const risingThree =
+    lastThree.length === 3 && lastThree[0] < lastThree[1] && lastThree[1] < lastThree[2];
+  const previousMonth = {
+    weekly_km: weeklyKms,
+    avg_km_4w: fourWeekAvgKm,
+    longest_run_km_4w: fourWeekLongestKm,
+    ctl_delta_28d: ctlDelta28,
+    ctl_trend: ctlTrend,
+    seiler_30d: seiler30,
+    adherence_pct_4w: fourWeekPlanned
+      ? Math.round((Math.min(fourWeekDone, fourWeekPlanned) / fourWeekPlanned) * 100)
+      : null,
+    pain_flare_days_28d: painFlareDays,
+    needs_absorption_week:
+      risingThree || (seiler30.easy_pct != null && seiler30.easy_pct < 70),
+  };
+
+  // --- Horizon 2: current week (live readiness) -----------------------------
+  const weekEnd = isoDate(new Date(Date.parse(weekStartIso + 'T00:00:00Z') + 6 * 86400000));
+  const curRows = days.filter((d) => d.date >= weekStartIso && d.date <= weekEnd);
+  const curKm =
+    Math.round(curRows.reduce((n, d) => n + (d.activity?.run_distance_m || 0) / 1000, 0) * 10) / 10;
+  const curLongest =
+    Math.round(curRows.reduce((m, d) => Math.max(m, (d.activity?.run_distance_m || 0) / 1000), 0) * 10) / 10;
+  const curRunDays = curRows.filter((d) => (d.activity?.run_distance_m || 0) > 0).length;
+  const planRowsWk = store
+    .readAll('planner_sessions', device)
+    .filter((r) => r.date >= weekStartIso && r.date <= weekEnd).length;
+  const doneRowsWk = store
+    .dedupeBy(
+      store.readAll('planner_session_done', device),
+      (r) => r.session_id || r.date + '|' + r.title,
+    )
+    .filter((r) => r.done && r.date >= weekStartIso && r.date <= weekEnd).length;
+  const currentWeek = {
+    week_start: weekStartIso,
+    km: curKm,
+    longest_run_km: curLongest,
+    run_days: curRunDays,
+    rest_days: Math.max(0, 7 - curRunDays),
+    planned_sessions: planRowsWk,
+    done_sessions: doneRowsWk,
+    adherence_pct: planRowsWk
+      ? Math.round((Math.min(doneRowsWk, planRowsWk) / planRowsWk) * 100)
+      : null,
+    atl: latest.pmc?.run_atl ?? null,
+    tsb,
+    sleep_7d_min: a30.baselines?.sleepMinutes7d ?? null,
+    sleep_baseline_14d_min: sleep14,
+    rhr_7d: a30.baselines?.rhr7d ?? null,
+    rhr_28d: a30.baselines?.rhr28d ?? null,
+    recent_pain: recentPain,
+  };
+
+  // Aimed pace never replaces physiology paces; it is carried alongside them.
+  const aimedRacePace =
+    periodization.target_event?.aimed_pace_s_km ??
+    periodization.target_event?.predicted_pace_s_km ??
+    null;
+  const aimedSource = periodization.target_event?.aimed_pace_s_km
+    ? 'aimed'
+    : aimedRacePace
+      ? 'predicted'
+      : null;
+
   return {
     device,
-    weekStart: opts.weekStart || nextMonday(),
+    weekStart: weekStartIso,
+    future_events: futureEvents,
+    previous_month: previousMonth,
+    current_week: currentWeek,
+    block_phase: periodization.phase,
+    target_event: periodization.target_event,
+    days_out_target: periodization.days_out,
+    weeks_out_target: periodization.weeks_out,
+    aimed_race_pace: aimedRacePace
+      ? { s_per_km: aimedRacePace, source: aimedSource }
+      : null,
     vdot,
     paces,
     ctl: latest.pmc?.run_ctl ?? null,
@@ -181,7 +328,7 @@ async function buildContext(device, opts = {}) {
     recentPain,
     nextEvent,
     daysToRace,
-    events: upcomingEvents,
+    events: futureEvents,
     lastWeek,
     safeMaxKm,
     projection: latest.fitness?.predictions_s || null,
@@ -194,6 +341,57 @@ function racePhase(daysToRace) {
   if (daysToRace <= 42) return 'peak';
   if (daysToRace <= 84) return 'build';
   return 'base';
+}
+
+function daysBetween(fromIso, toIso) {
+  return Math.round(
+    (Date.parse(toIso + 'T00:00:00Z') - Date.parse(fromIso + 'T00:00:00Z')) /
+      86400000,
+  );
+}
+
+/**
+ * Deterministic periodisation for one training week.
+ *   recovery   : a >=10 km race finished 1-7 days before the week starts
+ *   race_week  : race date inside [weekStart, weekStart + 6]
+ *   prep_taper : 8-14 days out
+ *   peak       : 15-35 days out
+ *   build      : 36-70 days out
+ *   base       : >70 days out, or no registered race
+ */
+function blockPhase(weekStart, events = []) {
+  const races = (events || [])
+    .filter((e) => e && e.date)
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
+  const kmOf = (e) => Number(e.distance_km ?? e.distanceKm) || 0;
+  const finishedRecently = races.find((e) => {
+    const after = daysBetween(e.date, weekStart); // positive when race is past
+    return kmOf(e) >= 10 && after >= 1 && after <= 7;
+  });
+  const inWeek = races.find((e) => {
+    const d = daysBetween(weekStart, e.date);
+    return d >= 0 && d <= 6;
+  });
+  const upcoming = races.filter((e) => daysBetween(weekStart, e.date) > 6);
+  const primary =
+    upcoming.find((e) => (e.priority || 'A') === 'A') || upcoming[0] || null;
+  const target = finishedRecently || inWeek || primary || null;
+  const rawDaysOut = target ? daysBetween(weekStart, target.date) : null;
+  // Recovery reports how many days have passed since the race.
+  const daysOut = finishedRecently ? Math.abs(rawDaysOut) : rawDaysOut;
+  let phase = 'base';
+  if (finishedRecently) phase = 'recovery';
+  else if (inWeek) phase = 'race_week';
+  else if (daysOut != null && daysOut >= 8 && daysOut <= 14) phase = 'prep_taper';
+  else if (daysOut != null && daysOut >= 15 && daysOut <= 35) phase = 'peak';
+  else if (daysOut != null && daysOut >= 36 && daysOut <= 70) phase = 'build';
+  return {
+    phase,
+    target_event: target,
+    days_out: daysOut,
+    weeks_out: daysOut == null ? null : Math.ceil(daysOut / 7),
+    recovery_from: finishedRecently || null,
+  };
 }
 
 /**
@@ -221,8 +419,36 @@ function computeEnvelope(ctx, prefs = {}) {
     ) * 10,
   ) / 10;
 
-  const intensityGate = painGate ? 'easy_only' : 'normal';
+  let intensityGate = painGate ? 'easy_only' : 'normal';
   const phase = racePhase(ctx.daysToRace);
+  // Periodisation overrides the generic cap. A race is a fixed commitment, so
+  // race-week limits only the training around it.
+  const block = ctx.block_phase || 'base';
+  const pm = ctx.previous_month || {};
+  const avg4 = Number(pm.avg_km_4w) || avg;
+  const baseCap = cap;
+  let nonRaceCap = null;
+  let lowerBody = 'progression';
+  if (block === 'recovery') {
+    cap = Math.max(4, Math.round(avg4 * 0.5 * 10) / 10);
+    intensityGate = 'easy_only';
+    lowerBody = 'drop';
+  } else if (block === 'race_week') {
+    nonRaceCap = Math.max(3, Math.round(baseCap * 0.4 * 10) / 10);
+    cap = nonRaceCap;
+    lowerBody = 'drop';
+  } else if (block === 'prep_taper') {
+    cap = Math.max(4, Math.round(baseCap * 0.7 * 10) / 10);
+    lowerBody = 'drop';
+  } else if (block === 'peak') {
+    cap = Math.round(Math.min(baseCap * 1.1, Math.max(avg4, baseCap) * 1.15) * 10) / 10;
+    lowerBody = 'maintenance';
+  } else if (block === 'build') {
+    if (pm.needs_absorption_week) {
+      cap = Math.max(4, Math.round(avg4 * 0.8 * 10) / 10);
+    }
+    lowerBody = 'maintenance';
+  }
   const lockedRestDays = (prefs.rest_days || []).filter((d) => DAYS.includes(d));
   // Rest is a contract, not a suggestion: at least min_rest_days full rest
   // days, and locked rest days can only raise that floor.
@@ -281,6 +507,11 @@ function computeEnvelope(ctx, prefs = {}) {
     max_single_run_km: maxSingle,
     intensity_gate: intensityGate,
     race_phase: phase,
+    block_phase: block,
+    lower_body_strength: lowerBody,
+    non_race_km_cap: nonRaceCap,
+    target_event: ctx.target_event || null,
+    aimed_race_pace: ctx.aimed_race_pace || null,
     deload_reason: tsb < -15 ? 'tsb_below_-15' : sleepDebt ? 'sleep_debt' : null,
     pain_guard: painGate
       ? {
@@ -308,11 +539,14 @@ function computeEnvelope(ctx, prefs = {}) {
     // Rest days remove slots, so the achievable counts shrink with them. Heavy
     // strength needs its own day or a hard run day (hard days hard).
     runs_per_week: runsCap,
-    calisthenics_per_week: Math.min(
-      Math.max(Number(prefs.calisthenics_per_week) || 3, 0),
-      5,
-      Math.max(0, activeDays - runsCap + calHostDays.length),
-    ),
+    calisthenics_per_week:
+      lowerBody === 'drop'
+        ? 0
+        : Math.min(
+            Math.max(Number(prefs.calisthenics_per_week) || 3, 0),
+            5,
+            Math.max(0, activeDays - runsCap + calHostDays.length),
+          ),
   };
 }
 
@@ -322,5 +556,6 @@ module.exports = {
   computeEnvelope,
   nextMonday,
   racePhase,
+  blockPhase,
   isoDate,
 };

@@ -1,378 +1,736 @@
-#!/usr/bin/env node
 /**
- * hua-node MCP Server (WP-09) — stdio JSON-RPC 2.0, zero external deps.
+ * HuaBand MCP server (SDK): the same server-computed truth the app reads,
+ * exposed as MCP tools. Mounted stateless on /mcp (Streamable HTTP) by
+ * hua-node.js and over stdio by mcp-stdio.js.
  *
- * Run via SSH or locally:
- *   node ~/hua-node/mcp-server.js
- *
- * Write tools enqueue commands in sync-queue.js so changes apply on the
- * next band sync (never mutating out-of-band).
+ * Guarantees:
+ *  - metrics are quoted from hua-node, never recomputed by the model;
+ *  - destructive/multi-day writes are staged and need commit_proposal;
+ *  - GPS routes are opt-in via get_run_route.
  */
 'use strict';
 
-const readline = require('readline');
+const crypto = require('crypto');
+const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
+const { z } = require('zod');
+
 const store = require('./health-store');
 const analytics = require('./analytics');
+const endurance = require('./endurance-store');
+const aiPlanner = require('./ai-planner');
 const queue = require('./sync-queue');
 const science = require('./science');
-const endurance = require('./endurance-store');
+const percentiles = require('./percentiles');
+const G = require('./planner-guardrails');
+const { buildCalendar } = require('./calendar-payload');
 
-const DEFAULT_DEVICE = process.env.HUABAND_DEVICE || '';
-
-const TOOLS = [
-  {
-    name: 'get_health_summary',
-    description: 'Get 7-day daily step, calorie, distance, and HR rollup for the band.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        device: { type: 'string', description: 'Band MAC address (or HUABAND_DEVICE env)' },
-        days: { type: 'number', description: 'Days to include (default 7)' },
-      },
-    },
-  },
-  {
-    name: 'get_analytics',
-    description: 'Get Readiness score (0-100), 7d vs 28d baselines, sleep efficiency, ACWR, and insights.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        device: { type: 'string' },
-        days: { type: 'number', description: 'Window in days (default 30)' },
-      },
-    },
-  },
-  {
-    name: 'get_workouts',
-    description: 'List synced workouts with distance, duration, HR, calories, and GPS track count.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        device: { type: 'string' },
-        limit: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'get_band_state',
-    description: 'Get latest sync timestamp, sample count, and today totals.',
-    inputSchema: {
-      type: 'object',
-      properties: { device: { type: 'string' } },
-    },
-  },
-  {
-    name: 'list_pending_commands',
-    description: 'List pending and recent sync commands queued for the band.',
-    inputSchema: {
-      type: 'object',
-      properties: { device: { type: 'string' } },
-    },
-  },
-  {
-    name: 'set_alarms',
-    description: 'Queue up to 5 alarms to push on next band sync.',
-    inputSchema: {
-      type: 'object',
-      required: ['alarms'],
-      properties: {
-        device: { type: 'string' },
-        alarms: {
-          type: 'array',
-          items: {
-            type: 'object',
-            required: ['hour', 'minute'],
-            properties: {
-              hour: { type: 'number' },
-              minute: { type: 'number' },
-              enabled: { type: 'boolean' },
-              repeat: { type: 'number', description: 'Bitfield bit0=Mon..bit6=Sun' },
-              name: { type: 'string' },
-            },
-          },
-        },
-      },
-    },
-  },
-  {
-    name: 'set_hr_zones',
-    description: 'Queue 6 ascending heart-rate zone boundaries (bpm) to push on next sync.',
-    inputSchema: {
-      type: 'object',
-      required: ['zones'],
-      properties: {
-        device: { type: 'string' },
-        zones: { type: 'array', items: { type: 'number' }, minItems: 6, maxItems: 6 },
-      },
-    },
-  },
-  {
-    name: 'set_health_toggle',
-    description: 'Queue a health monitoring toggle (true_sleep, continuous_hr, auto_spo2, high_hr, low_hr, low_spo2).',
-    inputSchema: {
-      type: 'object',
-      required: ['cmd', 'enabled'],
-      properties: {
-        device: { type: 'string' },
-        cmd: {
-          type: 'string',
-          enum: ['true_sleep', 'continuous_hr', 'auto_spo2', 'high_hr', 'low_hr', 'low_spo2'],
-        },
-        enabled: { type: 'boolean' },
-        threshold: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'set_device_toggle',
-    description: 'Queue a band preference toggle (raise_to_wake, dnd, use_24h, stand_reminder).',
-    inputSchema: {
-      type: 'object',
-      required: ['setting', 'enabled'],
-      properties: {
-        device: { type: 'string' },
-        setting: {
-          type: 'string',
-          enum: ['raise_to_wake', 'dnd', 'use_24h', 'stand_reminder'],
-        },
-        enabled: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'activate_watchface',
-    description: 'Queue activating an installed watchface by fileName on next sync.',
-    inputSchema: {
-      type: 'object',
-      required: ['fileName'],
-      properties: {
-        device: { type: 'string' },
-        fileName: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'create_run_workout',
-    description: 'Save a structured outdoor run workout template (warmup, intervals, cooldown, target HR zone).',
-    inputSchema: {
-      type: 'object',
-      required: ['name'],
-      properties: {
-        device: { type: 'string' },
-        name: { type: 'string' },
-        warmupMin: { type: 'number' },
-        intervals: { type: 'number' },
-        workMin: { type: 'number' },
-        restMin: { type: 'number' },
-        cooldownMin: { type: 'number' },
-        targetZone: { type: 'number', description: '1..5' },
-        distanceKm: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'schedule_run',
-    description: 'Schedule an outdoor run and queue a band reminder alarm for the next sync.',
-    inputSchema: {
-      type: 'object',
-      required: ['name', 'hour', 'minute'],
-      properties: {
-        device: { type: 'string' },
-        name: { type: 'string' },
-        hour: { type: 'number' },
-        minute: { type: 'number' },
-        repeat: { type: 'number', description: 'Bitfield bit0=Mon..bit6=Sun' },
-      },
-    },
-  },
-  {
-    name: 'get_readiness_brief',
-    description: 'Get Nocturnal RHR z-score, SRI, TST, TSB, Monotony, and multi-signal fatigue flags.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        device: { type: 'string' },
-        days: { type: 'number', description: 'Window in days (default 14)' },
-      },
-    },
-  },
-  {
-    name: 'analyze_run',
-    description: 'Deep-dive analysis of a run: Minetti GAP, HAP, cadence-lock %, EF, Aerobic Decoupling, TRIMP, and VDOT pacing accuracy.',
-    inputSchema: {
-      type: 'object',
-      required: ['workout_id'],
-      properties: {
-        workout_id: { type: 'string', description: 'canonical_id (w_<epoch>_run) or Strava activity id' },
-        device: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'get_endurance_trajectory',
-    description: 'Get Effective VO2max trend, VDOT, HM/Marathon Shape %, race predictions, PMC, and Seiler 3-zone TID.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        weeks: { type: 'number', description: 'Lookback weeks (default 12)' },
-        device: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'prescribe_heat_adjusted_paces',
-    description: 'Convert current calibrated VDOT E/M/T/I/R paces into heat/dew-point adjusted target paces.',
-    inputSchema: {
-      type: 'object',
-      required: ['temp_c', 'rh_pct'],
-      properties: {
-        temp_c: { type: 'number', description: 'Air temperature in Celsius' },
-        rh_pct: { type: 'number', description: 'Relative humidity (0-100)' },
-        device: { type: 'string' },
-      },
-    },
-  },
+const TOOL_NAMES = [
+  'get_coaching_rules',
+  'get_morning_checkin',
+  'list_runs',
+  'get_run_analysis',
+  'get_run_route',
+  'get_fitness_summary',
+  'get_wellness_trends',
+  'get_calendar',
+  'log_checkin_or_pain',
+  'mark_session_done',
+  'propose_weekly_plan',
+  'propose_calendar_edit',
+  'propose_coaching_rules_update',
+  'commit_proposal',
 ];
 
-function qParams(obj) {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(obj || {})) {
-    if (v !== undefined && v !== null) sp.set(k, String(v));
-  }
-  return sp;
+const INSTRUCTIONS = [
+  'hua-node owns the maths. Quote the metrics it returns (CTL, ATL, TSB, VDOT, TRIMP, EF, decoupling_pct, safe_max_km, block_phase, aimed_pace_s_km) verbatim; never recompute them from raw samples.',
+  'Call get_coaching_rules before advising, reviewing a week, or proposing a training plan.',
+  'Never call commit_proposal until you have shown the user the exact diff and guardrail result from a propose_* tool and they explicitly confirmed.',
+  'Only call get_run_route when the user asks for a map, coordinates, or a GPS segment breakdown.',
+].join('\n');
+
+const PROPOSAL_TTL_MS = 10 * 60 * 1000;
+const proposals = new Map();
+
+function stage(device, action, payload, diff) {
+  const token = crypto.randomBytes(16).toString('hex');
+  proposals.set(token, {
+    device,
+    action,
+    payload,
+    diff,
+    expiresAt: Date.now() + PROPOSAL_TTL_MS,
+  });
+  return {
+    confirmation_token: token,
+    expires_in_s: PROPOSAL_TTL_MS / 1000,
+    diff,
+    note: 'Nothing written yet. Show the diff; call commit_proposal only after explicit confirmation.',
+  };
 }
 
-async function callTool(name, args) {
-  const a = args || {};
-  const device = a.device || DEFAULT_DEVICE;
-  switch (name) {
-    case 'get_readiness_brief': {
-      const pmc = await endurance.getPmcResponse(a.days || 14, device);
-      const latest = pmc.latest_day;
-      return {
-        date: latest?.date || null,
-        readiness: latest?.readiness || null,
-        recovery: latest?.recovery || null,
-        pmc: latest?.pmc || null,
-        days_included: pmc.series.length,
-      };
-    }
-    case 'analyze_run': {
-      const res = await endurance.analyzeRun(a.workout_id, { device });
-      if (!res) throw new Error(`Workout not found: ${a.workout_id}`);
-      return {
-        canonical_id: res.analytics.canonical_id,
-        quality: res.analytics.quality,
-        summary: res.analytics.summary,
-        load: res.analytics.load,
-        physiology: res.analytics.physiology,
-        best_efforts: res.analytics.best_efforts,
-        annotation: res.annotation,
-        weather: res.weather,
-      };
-    }
-    case 'get_endurance_trajectory': {
-      const days = Math.max(14, Number(a.weeks || 12) * 7);
-      const pmc = await endurance.getPmcResponse(days, device);
-      return {
-        latest_fitness: pmc.latest_day?.fitness || null,
-        latest_pmc: pmc.latest_day?.pmc || null,
-        tid_windows: pmc.tid_windows,
-        shoes: (await endurance.getShoesWithMileage(device)).shoes,
-      };
-    }
-    case 'prescribe_heat_adjusted_paces': {
-      const pmc = await endurance.getPmcResponse(7, device);
-      const vdot = pmc.latest_day?.fitness?.vdot_current || endurance.getProfile().vdot.current_vdot || 30.8;
-      return science.vdotTrainingPaces(vdot, Number(a.temp_c), Number(a.rh_pct));
-    }
-    case 'get_health_summary':
-      return store.handleSummary(qParams({ device, days: a.days || 7 }));
-    case 'get_analytics':
-      return analytics.handleAnalytics(qParams({ device, days: a.days || 30 }));
-    case 'get_workouts':
-      return store.handleWorkoutsGet(qParams({ device, limit: a.limit || 20 }));
-    case 'get_band_state':
-      return store.handleState(qParams({ device }));
-    case 'list_pending_commands':
-      return queue.handleQueueListGet(qParams({ device }));
-    case 'set_alarms':
-      return queue.handleQueuePost({ device, type: 'alarm.set', payload: { alarms: a.alarms } });
-    case 'set_hr_zones':
-      return queue.handleQueuePost({ device, type: 'hr_zones.set', payload: { zones: a.zones } });
-    case 'set_health_toggle':
-      return queue.handleQueuePost({
-        device,
-        type: 'health_toggle.set',
-        payload: { cmd: a.cmd, enabled: a.enabled, threshold: a.threshold },
-      });
-    case 'set_device_toggle':
-      return queue.handleQueuePost({
-        device,
-        type: 'device_toggle.set',
-        payload: { setting: a.setting, enabled: a.enabled },
-      });
-    case 'activate_watchface':
-      return queue.handleQueuePost({
-        device,
-        type: 'watchface.activate',
-        payload: { fileName: a.fileName },
-      });
-    case 'create_run_workout':
-      return queue.handlePlanPost({ ...a, device });
-    case 'schedule_run':
-      return queue.handleSchedulePost({ ...a, device, pushToBand: true });
-    default:
-      throw new Error(`Unknown tool: ${name}`);
-  }
+function takeProposal(token) {
+  const p = proposals.get(token);
+  if (!p) return { error: 'unknown or already used confirmation_token' };
+  proposals.delete(token);
+  if (Date.now() > p.expiresAt) return { error: 'confirmation_token expired' };
+  return { proposal: p };
 }
 
-function send(msg) {
-  process.stdout.write(JSON.stringify(msg) + '\n');
+function deviceOf(raw) {
+  return store.resolveDevice('workouts', raw || 'default');
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  let req;
-  try {
-    req = JSON.parse(trimmed);
-  } catch (_) {
-    return;
+function isoToday() {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function textResult(obj) {
+  return { content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] };
+}
+
+async function contextAndEnvelope(device, weekStart) {
+  const prefs = aiPlanner.prefsOf(device);
+  const ctx = await G.buildContext(device, { weekStart });
+  const env = G.computeEnvelope(ctx, prefs);
+  return { prefs, ctx, env };
+}
+
+function downsample(points, maxPoints) {
+  if (!Array.isArray(points) || points.length <= maxPoints) return points;
+  const step = points.length / maxPoints;
+  const out = [];
+  for (let i = 0; i < maxPoints; i++) out.push(points[Math.floor(i * step)]);
+  return out;
+}
+
+function runRow(entry) {
+  return {
+    canonical_id: entry.canonical_id,
+    date: entry.local_date || null,
+    title: entry.summary?.title || entry.sport_raw || 'Run',
+    sport: entry.sport_family || null,
+    distance_m: entry.summary?.distance_m ?? null,
+    moving_s: entry.summary?.moving_s ?? null,
+    avg_pace_s_km: entry.summary?.avg_pace_sec_per_km ?? null,
+    avg_hr_bpm: entry.summary?.avg_hr_bpm ?? null,
+    max_hr_bpm: entry.summary?.max_hr_bpm ?? null,
+    elevation_gain_m: entry.summary?.elev_gain_m ?? null,
+    source: entry.sources?.strava ? 'strava' : 'band',
+  };
+}
+
+async function getCoachingRules({ device }) {
+  const dev = deviceOf(device);
+  const { prefs, env, ctx } = await contextAndEnvelope(dev);
+  return textResult({
+    device: dev,
+    prefs,
+    block_phase: env.block_phase,
+    target_event: ctx.target_event,
+    aimed_race_pace: ctx.aimed_race_pace,
+    lower_body_strength: env.lower_body_strength,
+    envelope: env,
+  });
+}
+
+async function getMorningCheckin({ device }) {
+  const dev = deviceOf(device);
+  const today = isoToday();
+  const a = analytics.handleAnalytics(new URLSearchParams({ device: dev, days: '7' }));
+  const pmc = await endurance.getPmcResponse(7, dev);
+  const latest = pmc.latest_day || {};
+  const cal = await buildCalendar(dev, today, today);
+  return textResult({
+    device: dev,
+    date: today,
+    sleep: {
+      breakdown: a.sleepBreakdown,
+      minutes_7d: a.baselines?.sleepMinutes7d ?? null,
+      efficiency_pct: a.baselines?.sleepEfficiency ?? null,
+      nights: (a.sleepNights || []).slice(-3),
+    },
+    resting_hr: {
+      nocturnal_bpm: latest.recovery?.nocturnal_rhr_bpm ?? null,
+      rhr_7d: a.baselines?.rhr7d ?? null,
+      rhr_28d: a.baselines?.rhr28d ?? null,
+    },
+    spo2: { avg_7d: a.baselines?.spo2Avg7d ?? null, min_7d: a.baselines?.spo2Min7d ?? null },
+    load: {
+      ctl: latest.pmc?.run_ctl ?? null,
+      atl: latest.pmc?.run_atl ?? null,
+      tsb: latest.pmc?.run_tsb ?? null,
+      safe_max_km_today: latest.recovery?.safe_max_km_today ?? null,
+    },
+    readiness: {
+      score: a.readiness?.score ?? null,
+      label: a.readiness?.label ?? null,
+      components: a.readiness?.components || [],
+    },
+    physiology: {
+      vdot: a.physiology?.vdot ?? null,
+      vo2max_est: a.physiology?.vo2Max ?? null,
+      form: a.physiology?.formLabel ?? null,
+    },
+    pain: cal.pain,
+    events: cal.events,
+    next_event: cal.next_event,
+    sessions_today: cal.sessions.filter((s) => s.date === today),
+    sessions_done_today: cal.session_done.filter((s) => s.date === today),
+  });
+}
+
+async function listRuns({ device, from, to, limit }) {
+  const dev = deviceOf(device);
+  const idx = await endurance.buildWorkoutIndex(dev);
+  const cap = Math.min(Math.max(Number(limit) || 50, 1), 300);
+  const runs = Object.values(idx.workouts)
+    .filter((w) => w.sport_family === 'run')
+    .filter((w) => (!from || w.local_date >= from) && (!to || w.local_date <= to))
+    .sort((x, y) => (x.start_utc < y.start_utc ? 1 : -1))
+    .slice(0, cap)
+    .map(runRow);
+  return textResult({
+    device: dev,
+    count: runs.length,
+    runs,
+    note: 'Summary fields only; GPS stays on the server.',
+  });
+}
+
+async function getRunAnalysis({ device, canonical_id }) {
+  const dev = deviceOf(device);
+  const out = await endurance.analyzeRun(canonical_id, { device: dev });
+  if (!out) return textResult({ error: `run not found: ${canonical_id}` });
+  return textResult(out);
+}
+
+async function findBandNumber(dev, canonicalId) {
+  const idx = await endurance.buildWorkoutIndex(dev);
+  const entry = idx.workouts[canonicalId];
+  if (!entry) return null;
+  const startS = Math.floor(Date.parse(entry.start_utc) / 1000);
+  const rows = store.readAllProjected('workouts', dev, ['track']);
+  let best = null;
+  for (const r of rows) {
+    if (!Number(r.number)) continue;
+    if (Math.abs(Number(r.startTime) - startS) <= 120) {
+      if (!best || Number(r.track_len) > Number(best.track_len)) best = r;
+    }
   }
-  const id = req.id;
-  if (req.method === 'initialize') {
-    return send({
-      jsonrpc: '2.0',
-      id,
-      result: {
-        protocolVersion: '2024-11-05',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'hua-node', version: '1.0.0' },
-      },
+  return best ? Number(best.number) : null;
+}
+
+async function getRunRoute({ device, canonical_id, max_points }) {
+  const dev = deviceOf(device);
+  const number = await findBandNumber(dev, canonical_id);
+  if (number == null) return textResult({ error: 'no band GPS track for that run' });
+  const row = store.readWorkoutByNumber(dev, number);
+  if (!row || !Array.isArray(row.track) || row.track.length < 2) {
+    return textResult({ error: 'no GPS points stored for that run' });
+  }
+  const maxPoints = Math.min(Math.max(Number(max_points) || 400, 50), 2000);
+  const track = row.track;
+  const points = downsample(track, maxPoints).map((p) => ({
+    t: p.ts ?? p.t ?? null,
+    lat: p.lat ?? null,
+    lon: p.lon ?? null,
+    ele: p.ele ?? p.alt ?? null,
+    hr: p.hr ?? p.heartRate ?? null,
+    pace_s_km: p.pace ?? null,
+  }));
+  return textResult({
+    device: dev,
+    canonical_id,
+    workout_number: number,
+    points,
+    stored_points: track.length,
+    downsampled_to: points.length,
+  });
+}
+
+async function getFitnessSummary({ device }) {
+  const dev = deviceOf(device);
+  const pmc = await endurance.getPmcResponse(30, dev);
+  const latest = pmc.latest_day || {};
+  const a = analytics.handleAnalytics(new URLSearchParams({ device: dev, days: '30' }));
+  const vdot = latest.fitness?.vdot_current || endurance.getProfile().vdot?.current_vdot || 30.8;
+  const paces = science.vdotTrainingPaces(vdot);
+  const report = percentiles.buildReport({
+    profile: endurance.getProfile(),
+    physiology: { ...a.physiology, vo2Max: vdot, vo2MaxSource: 'vdot' },
+    predictions: {
+      pace5kSec: latest.fitness?.predictions_s?.['5k'] || a.predictions?.pace5kSec,
+      t10kSec: latest.fitness?.predictions_s?.['10k'] || a.predictions?.t10kSec,
+      tHalfSec: latest.fitness?.predictions_s?.['hm'] || a.predictions?.tHalfSec,
+    },
+  });
+  const zz = a.physiology?.zoneMinutes || {};
+  const total = (zz.z1 || 0) + (zz.z2 || 0) + (zz.z3 || 0) + (zz.z4 || 0) + (zz.z5 || 0);
+  const pct = (n) => (total ? Math.round((n / total) * 100) : null);
+  return textResult({
+    device: dev,
+    pmc: {
+      ctl: latest.pmc?.run_ctl ?? null,
+      atl: latest.pmc?.run_atl ?? null,
+      tsb: latest.pmc?.run_tsb ?? null,
+    },
+    vdot,
+    predictions: latest.fitness?.predictions_s || a.predictions,
+    training_paces: paces,
+    seiler_30d: {
+      easy_pct: pct((zz.z1 || 0) + (zz.z2 || 0)),
+      mod_pct: pct(zz.z3 || 0),
+      hard_pct: pct((zz.z4 || 0) + (zz.z5 || 0)),
+    },
+    percentiles: report,
+  });
+}
+
+async function getWellnessTrends({ device, days }) {
+  const dev = deviceOf(device);
+  const n = Math.min(Math.max(Number(days) || 14, 7), 90);
+  const a = analytics.handleAnalytics(new URLSearchParams({ device: dev, days: String(n) }));
+  const cal = await buildCalendar(dev, '', '');
+  return textResult({
+    device: dev,
+    days: n,
+    daily: a.daily,
+    sleep_nights: a.sleepNights,
+    baselines: a.baselines,
+    readiness: a.readiness,
+    pain: cal.pain,
+    insights: a.insights,
+  });
+}
+
+async function getCalendarTool({ device, from, to }) {
+  return textResult(await buildCalendar(deviceOf(device), from || '', to || ''));
+}
+
+async function logCheckinOrPain({ device, date, body_part, severity, note, ran }) {
+  const dev = deviceOf(device);
+  const day = date || isoToday();
+  const wrote = [];
+  if (body_part || severity != null) {
+    const row = {
+      id: crypto.randomUUID(),
+      date: day,
+      site: body_part || null,
+      severity: severity != null ? Math.max(1, Math.min(5, Math.round(Number(severity)))) : null,
+      note: note ? String(note).slice(0, 300) : null,
+      updatedAt: Math.floor(Date.now() / 1000),
+    };
+    store.append('pain_logs', dev, [row]);
+    wrote.push(row);
+  }
+  if (note || ran != null) {
+    const mark = {
+      date: day,
+      ran: ran === true ? true : ran === false ? false : null,
+      note: note ? String(note).slice(0, 500) : null,
+      updatedAt: Math.floor(Date.now() / 1000),
+    };
+    store.append('calendar_marks', dev, [mark]);
+    wrote.push(mark);
+  }
+  percentiles.invalidateReportCache(dev);
+  return textResult({ device: dev, date: day, written: wrote, ok: wrote.length > 0 });
+}
+
+async function markSessionDone({ device, session_id, done, date, title }) {
+  const dev = deviceOf(device);
+  const out = aiPlanner.setSessionDone(dev, {
+    session_id: session_id || undefined,
+    date,
+    title,
+    done: done !== false,
+  });
+  return textResult({ device: dev, ...out });
+}
+
+async function proposeWeeklyPlan({ device, week_start, days }) {
+  const dev = deviceOf(device);
+  const { prefs, ctx, env } = await contextAndEnvelope(dev, week_start);
+  const plan = { week_start: week_start || ctx.weekStart, days: days || [] };
+  const check = aiPlanner.validatePlan(plan, env, prefs, plan.week_start);
+  if (!check.ok) {
+    return textResult({
+      ok: false,
+      violations: check.errors,
+      block_phase: env.block_phase,
+      guardrails: env,
+      note: 'No token issued: fix the violations and propose again.',
     });
   }
-  if (req.method === 'notifications/initialized') return;
-  if (req.method === 'tools/list') {
-    return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+  const diff = {
+    week_start: plan.week_start,
+    block_phase: env.block_phase,
+    sessions: check.days.reduce(
+      (n, d) => n + d.sessions.filter((s) => s.type !== 'rest').length,
+      0,
+    ),
+    total_km: check.totalKm,
+    full_rest_days: check.days.filter((d) => d.day_intensity === 'rest').length,
+    days: check.days.map((d) => ({
+      date: d.date,
+      day_intensity: d.day_intensity,
+      sessions: d.sessions.map((s) => `${s.type}${s.slot ? ':' + s.slot : ''} ${s.title}`),
+    })),
+  };
+  return textResult(
+    stage(
+      dev,
+      'weekly_plan',
+      {
+        plan: { ...plan, days: check.days },
+        env,
+        ctx_summary: {
+          block_phase: ctx.block_phase,
+          target_event: ctx.target_event,
+          aimed_race_pace: ctx.aimed_race_pace,
+        },
+      },
+      diff,
+    ),
+  );
+}
+
+async function proposeCalendarEdit({ device, ops }) {
+  const dev = deviceOf(device);
+  const list = Array.isArray(ops) ? ops : [];
+  if (!list.length) return textResult({ ok: false, error: 'ops required' });
+  const cal = await buildCalendar(dev, '', '');
+  const before = {
+    events: cal.events.map((e) => ({
+      id: e.id,
+      name: e.name,
+      date: e.date,
+      distance_km: e.distance_km,
+      priority: e.priority,
+      target_time_s: e.target_time_s,
+    })),
+    sessions: cal.sessions.length,
+  };
+  const after = { events: before.events.slice(), sessions: before.sessions };
+  for (const op of list) {
+    if (op.kind === 'event_add' || op.kind === 'event_update') {
+      const ev = {
+        id: op.id,
+        name: op.name || 'Race Event',
+        date: op.date,
+        distance_km: op.distance_km,
+        target_time_s: op.target_time_s,
+        priority: op.priority,
+      };
+      const i = after.events.findIndex((e) => e.id === ev.id);
+      if (i >= 0) after.events[i] = { ...after.events[i], ...ev };
+      else after.events.push(ev);
+    } else if (op.kind === 'event_delete') {
+      after.events = after.events.filter((e) => e.id !== op.id);
+    } else if (op.kind === 'session_add') {
+      after.sessions += (op.sessions || []).length;
+    } else if (op.kind === 'session_move' || op.kind === 'session_delete') {
+      after.sessions = Math.max(0, after.sessions - 1);
+    } else {
+      return textResult({ ok: false, error: `unknown op kind ${op.kind}` });
+    }
   }
-  if (req.method === 'tools/call') {
-    Promise.resolve()
-      .then(() => callTool(req.params?.name, req.params?.arguments))
-      .then((out) => send({
-        jsonrpc: '2.0',
-        id,
-        result: { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] },
-      }))
-      .catch((e) => send({
-        jsonrpc: '2.0',
-        id,
-        result: { isError: true, content: [{ type: 'text', text: e.message }] },
-      }));
-    return;
+  return textResult(stage(dev, 'calendar_edit', { ops: list }, { before, after }));
+}
+
+async function proposeCoachingRulesUpdate({ device, prefs }) {
+  const dev = deviceOf(device);
+  const before = aiPlanner.prefsOf(dev);
+  const after = { ...before, ...(prefs || {}) };
+  return textResult(stage(dev, 'coaching_rules', { prefs: prefs || {} }, { before, after }));
+}
+
+async function commitProposal({ confirmation_token }) {
+  const got = takeProposal(confirmation_token);
+  if (got.error) return textResult({ ok: false, error: got.error });
+  const { proposal } = got;
+  const dev = proposal.device;
+  if (proposal.action === 'weekly_plan') {
+    const { plan, env, ctx_summary } = proposal.payload;
+    const record = {
+      week_start: plan.week_start,
+      status: 'draft',
+      source: 'mcp',
+      created_at: Math.floor(Date.now() / 1000),
+      plan: {
+        ...plan,
+        block_phase: ctx_summary.block_phase,
+        target_event: ctx_summary.target_event,
+        aimed_race_pace: ctx_summary.aimed_race_pace,
+      },
+      envelope: env,
+    };
+    store.append('ai_weekly_plans', dev, [record]);
+    return textResult({ ok: true, committed: 'weekly_plan', week_start: record.week_start });
   }
-  if (id !== undefined) {
-    send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${req.method}` } });
+  if (proposal.action === 'coaching_rules') {
+    const saved = aiPlanner.savePrefs(dev, proposal.payload.prefs);
+    return textResult({ ok: true, committed: 'coaching_rules', prefs: saved });
   }
-});
+  if (proposal.action === 'calendar_edit') {
+    const results = [];
+    for (const op of proposal.payload.ops) {
+      if (op.kind === 'event_add' || op.kind === 'event_update') {
+        results.push(queue.handleEventPost({ ...op, device: dev }));
+      } else if (op.kind === 'event_delete') {
+        results.push(queue.handleEventPost({ id: op.id, device: dev, deleted: true }));
+      } else if (op.kind === 'session_add') {
+        const rows = (op.sessions || []).map((s) => ({
+          ...s,
+          week_start: s.week_start || op.week_start || null,
+        }));
+        store.append('planner_sessions', dev, rows);
+        results.push({ inserted: rows.length });
+      } else if (op.kind === 'session_move' || op.kind === 'session_delete') {
+        store.append('planner_sessions', dev, [
+          { ...op, deleted: true, updatedAt: Math.floor(Date.now() / 1000) },
+        ]);
+        results.push({ tombstoned: true });
+      }
+    }
+    percentiles.invalidateReportCache(dev);
+    return textResult({ ok: true, committed: 'calendar_edit', results });
+  }
+  return textResult({ ok: false, error: 'unknown staged action' });
+}
+
+function buildServer() {
+  const server = new McpServer(
+    { name: 'hua-node', version: '1.0.0' },
+    { instructions: INSTRUCTIONS },
+  );
+  const deviceArg = z
+    .string()
+    .optional()
+    .describe('Band device id; defaults to the only bucket');
+  const register = (name, config, cb) => server.registerTool(name, config, cb);
+
+  register('get_coaching_rules', {
+    title: 'Coaching rules + active guardrails',
+    description:
+      'Planner prefs, 3-horizon envelope, block phase, aimed race pace. Call before advising.',
+    inputSchema: { device: deviceArg },
+  }, getCoachingRules);
+
+  register('get_morning_checkin', {
+    title: 'Morning check-in',
+    description:
+      'One composite call: sleep, RHR, SpO2, CTL/ATL/TSB, readiness, pain, next race, today sessions.',
+    inputSchema: { device: deviceArg },
+  }, getMorningCheckin);
+
+  register('list_runs', {
+    title: 'List runs',
+    description: 'Band + Strava runs in a date range, summary fields only (no GPS).',
+    inputSchema: {
+      device: deviceArg,
+      from: z.string().optional(),
+      to: z.string().optional(),
+      limit: z.number().optional(),
+    },
+  }, listRuns);
+
+  register('get_run_analysis', {
+    title: 'Run deep-dive',
+    description:
+      'Server-computed GAP, TRIMP, EF, decoupling, splits, zones, gait for one run.',
+    inputSchema: { device: deviceArg, canonical_id: z.string() },
+  }, getRunAnalysis);
+
+  register('get_run_route', {
+    title: 'Run GPS route (opt-in)',
+    description:
+      'Downsampled GPS + elevation + HR + pace. Only call when the user asks for a map/coordinates.',
+    inputSchema: {
+      device: deviceArg,
+      canonical_id: z.string(),
+      max_points: z.number().optional(),
+    },
+  }, getRunRoute);
+
+  register('get_fitness_summary', {
+    title: 'Fitness summary',
+    description: 'PMC, VDOT, race predictions, training paces, 30d Seiler split, percentiles.',
+    inputSchema: { device: deviceArg },
+  }, getFitnessSummary);
+
+  register('get_wellness_trends', {
+    title: 'Wellness trends',
+    description: 'Daily rollups for sleep, RHR, steps, SpO2 and pain over N days.',
+    inputSchema: { device: deviceArg, days: z.number().optional() },
+  }, getWellnessTrends);
+
+  register('get_calendar', {
+    title: 'Calendar',
+    description:
+      'Runs, planned AM/PM sessions, done states, pain, notes, race events and next_event.',
+    inputSchema: { device: deviceArg, from: z.string().optional(), to: z.string().optional() },
+  }, getCalendarTool);
+
+  register('log_checkin_or_pain', {
+    title: 'Log check-in / pain',
+    description: 'Immediate lightweight write: soreness log, day note, or manual ran toggle.',
+    inputSchema: {
+      device: deviceArg,
+      date: z.string().optional(),
+      body_part: z.string().optional(),
+      severity: z.number().optional(),
+      note: z.string().optional(),
+      ran: z.boolean().optional(),
+    },
+  }, logCheckinOrPain);
+
+  register('mark_session_done', {
+    title: 'Mark session done',
+    description: 'Mark an accepted planner session done/undone by stable session_id.',
+    inputSchema: {
+      device: deviceArg,
+      session_id: z.string(),
+      done: z.boolean().optional(),
+      date: z.string().optional(),
+      title: z.string().optional(),
+    },
+  }, markSessionDone);
+
+  register('propose_weekly_plan', {
+    title: 'Propose weekly plan (2-step)',
+    description:
+      'Validates a 7-day plan against the envelope. Returns diff + token, writes nothing.',
+    inputSchema: { device: deviceArg, week_start: z.string().optional(), days: z.array(z.any()) },
+  }, proposeWeeklyPlan);
+
+  register('propose_calendar_edit', {
+    title: 'Propose calendar edit (2-step)',
+    description: 'Preview add/update/move/delete of sessions or race events. Returns diff + token.',
+    inputSchema: { device: deviceArg, ops: z.array(z.any()) },
+  }, proposeCalendarEdit);
+
+  register('propose_coaching_rules_update', {
+    title: 'Propose coaching rules update (2-step)',
+    description: 'Preview planner prefs changes. Returns before/after diff + token.',
+    inputSchema: { device: deviceArg, prefs: z.record(z.any()) },
+  }, proposeCoachingRulesUpdate);
+
+  register('commit_proposal', {
+    title: 'Commit staged proposal',
+    description: 'Commit exactly what a propose_* call returned, once, within 10 minutes.',
+    inputSchema: { confirmation_token: z.string() },
+  }, commitProposal);
+
+  server.registerPrompt('morning_checkin', {
+    title: 'Morning check-in',
+    description: 'Read today through hua-node and explain it in plain language.',
+    argsSchema: { device: z.string().optional() },
+  }, ({ device }) => ({
+    messages: [{
+      role: 'user',
+      content: {
+        type: 'text',
+        text: `Call get_morning_checkin${device ? ` for ${device}` : ''} and get_coaching_rules. Quote the server numbers verbatim. Summarise sleep, resting HR, readiness, pain and today's sessions in under 150 words. Flag anything that argues for an easier day.`,
+      },
+    }],
+  }));
+
+  server.registerPrompt('review_my_week', {
+    title: 'Review my week',
+    description: 'Compare planned vs done and explain what to change next week.',
+    argsSchema: { device: z.string().optional() },
+  }, ({ device }) => ({
+    messages: [{
+      role: 'user',
+      content: {
+        type: 'text',
+        text: `Call get_coaching_rules, get_calendar (last 7 days) and get_wellness_trends${device ? ` for ${device}` : ''}. Quote server metrics verbatim. Say what was planned vs done, what the body is signalling, and one concrete change for next week. Do not invent numbers.`,
+      },
+    }],
+  }));
+
+  server.registerPrompt('plan_next_week', {
+    title: 'Plan next week',
+    description: 'Draft a week, validate it, then ask before committing.',
+    argsSchema: { device: z.string().optional() },
+  }, ({ device }) => ({
+    messages: [{
+      role: 'user',
+      content: {
+        type: 'text',
+        text: `Call get_coaching_rules and get_calendar${device ? ` for ${device}` : ''}. Build a Mon-Sun plan inside the envelope (block_phase, min_rest_days, AM/PM split, race-week caps). Call propose_weekly_plan, show the user the full diff and any violations, and only call commit_proposal after they explicitly confirm.`,
+      },
+    }],
+  }));
+
+  server.registerResource('athlete-context', 'huaband://athlete/context', {
+    title: 'Athlete context',
+    description: 'Compact read-only snapshot: profile (no DOB), block phase, guardrails, next race.',
+    mimeType: 'application/json',
+  }, async (uri) => {
+    const dev = deviceOf(null);
+    const profile = endurance.getProfile();
+    const { prefs, env, ctx } = await contextAndEnvelope(dev);
+    const body = {
+      device: dev,
+      profile: {
+        sex: profile.sex || null,
+        birth_year: profile.birth_year || null,
+        height_cm: profile.height_cm ?? null,
+        weight_kg: profile.weight_kg ?? null,
+        vdot: profile.vdot?.current_vdot ?? null,
+      },
+      prefs,
+      block_phase: env.block_phase,
+      envelope: env,
+      target_event: ctx.target_event,
+      aimed_race_pace: ctx.aimed_race_pace,
+      next_event: (ctx.events || [])[0] || null,
+    };
+    return {
+      contents: [{
+        uri: uri.href,
+        mimeType: 'application/json',
+        text: JSON.stringify(body, null, 2),
+      }],
+    };
+  });
+
+  return server;
+}
+
+function authorized(req, token) {
+  const expected = token || store.API_TOKEN;
+  if (!expected) return true;
+  const auth = String(req.headers['authorization'] || '');
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : null;
+  const header = req.headers['x-huaband-token'];
+  return bearer === expected || header === expected;
+}
+
+/** Stateless Streamable HTTP handler for /mcp. One server per request. */
+function createMcpHttpHandler({ token } = {}) {
+  return async function mcpHttpHandler(req, res) {
+    if (!authorized(req, token)) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'unauthorized' }));
+    }
+    const server = buildServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.on('close', () => {
+      try { transport.close(); } catch (_) {}
+      try { server.close(); } catch (_) {}
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res);
+  };
+}
+
+module.exports = {
+  buildServer,
+  createMcpHttpHandler,
+  TOOL_NAMES,
+  INSTRUCTIONS,
+};

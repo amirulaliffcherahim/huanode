@@ -1,0 +1,16 @@
+{
+  "name": "hua-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HuaBand companion server (health store, analytics, planner, MCP)",
+  "main": "hua-node.js",
+  "scripts": {
+    "start": "node hua-node.js",
+    "test": "node --test",
+    "mcp": "node mcp-stdio.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.76"
+  }
+}

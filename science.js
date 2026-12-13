@@ -434,6 +434,53 @@ function predictRaces(anchor) {
   return out;
 }
 
+/** Race distances keyed by the generic VDOT prediction bucket. */
+const RACE_BUCKETS = { '5k': 5, '10k': 10, '15k': 15, hm: 21.0975, m: 42.195 };
+
+function raceBucketForKm(km) {
+  if (km <= 6) return '5k';
+  if (km <= 12) return '10k';
+  if (km <= 16) return '15k';
+  if (km <= 22) return 'hm';
+  return 'm';
+}
+
+/**
+ * One calendar event with both the athlete's goal and the fitness prediction:
+ * aimed pace comes from their target time, predicted pace from unified VDOT.
+ */
+function enrichEvent(e, vdot) {
+  const km = Number(e.distanceKm || e.distance_km) || null;
+  const targetRaw =
+    e.target_time_s != null
+      ? Number(e.target_time_s)
+      : e.targetMin != null
+        ? Math.round(Number(e.targetMin) * 60)
+        : e.target_min != null
+          ? Math.round(Number(e.target_min) * 60)
+          : null;
+  const target = targetRaw && targetRaw > 0 ? Math.round(targetRaw) : null;
+  let predictedTimeS = null;
+  let predictedPaceSKm = null;
+  if (vdot && km) {
+    const bucket = raceBucketForKm(km);
+    const base = predictRaces({ vdot }).times[bucket].seconds;
+    predictedTimeS = Math.round(base * (km / RACE_BUCKETS[bucket]));
+    predictedPaceSKm = Math.round(predictedTimeS / km);
+  }
+  return {
+    id: e.id,
+    name: e.name || 'Race',
+    date: e.date,
+    distance_km: km,
+    priority: e.priority === 'B' || e.priority === 'C' ? e.priority : 'A',
+    target_time_s: target,
+    aimed_pace_s_km: target && km ? Math.round(target / km) : null,
+    predicted_pace_s_km: predictedPaceSKm,
+    predicted_time_s: predictedTimeS,
+  };
+}
+
 /** Generate Daniels E/M/T/I/R pace zones (sec/km) + optional heat-adjusted paces. */
 function vdotTrainingPaces(vdot, tempC = null, rhPct = null) {
   if (!vdot || vdot < 20) return null;
@@ -1279,6 +1326,7 @@ module.exports = {
   riegelExponent,
   riegelPredict,
   predictRaces,
+  enrichEvent,
   summariseForm,
   runningEfficiency,
   FORM_REFERENCE,

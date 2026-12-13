@@ -27,6 +27,10 @@ const store = require('./health-store.js');
 const analytics = require('./analytics.js');
 const percentiles = require('./percentiles.js');
 const aiPlanner = require('./ai-planner.js');
+const G = require('./planner-guardrails.js');
+const calendarPayload = require('./calendar-payload.js');
+
+let mcpHttp = null;
 const queue = require('./sync-queue.js');
 const wfMaker = require('./watchface-maker.js');
 const hwtUnpack = require('./hwt-unpack.js');
@@ -263,6 +267,13 @@ function fromFile(done) {
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, `http://localhost:${PORT}`);
 
+  // ---------- MCP (stateless Streamable HTTP) ----------
+  // Lazy require keeps the SDK (and its zod copy) out of RAM for REST-only days.
+  if (u.pathname === '/mcp') {
+    if (!mcpHttp) mcpHttp = require('./mcp-server.js').createMcpHttpHandler();
+    return mcpHttp(req, res);
+  }
+
 
   // ---------- health store (server-side home for band data) ----------
   // Protect both reads and writes on /api/health/* when API_TOKEN is set
@@ -460,47 +471,11 @@ const server = http.createServer((req, res) => {
       case '/api/calendar': {
         const from = u.searchParams.get('from') || '';
         const to = u.searchParams.get('to') || '';
-        const dev = requestDevice(u.searchParams.get('device'));
-        return endurance.buildWorkoutIndex(dev).then((idx) => {
-          const inRange = (d) => d && (!from || d >= from) && (!to || d <= to);
-          const runs = Object.entries(idx.workouts)
-            .map(([id, w]) => ({
-              id,
-              date: w.local_date || '',
-              title: w.summary?.title || w.sport_raw || 'Run',
-              sport: w.sport_family || '',
-              distance_m: w.summary?.distance_m ?? 0,
-              moving_s: w.summary?.moving_s ?? 0,
-              source: w.sources?.strava ? 'strava' : 'band',
-            }))
-            .filter((r) => r.sport === 'run' && inRange(r.date));
-          // Soreness / pain logs attach to a workout, so project them onto
-          // the workout's local date for the calendar.
-          const anns = endurance.getAnnotations().annotations || {};
-          const pain = Object.entries(anns)
-            .map(([id, a]) => ({
-              id,
-              date: idx.workouts[id]?.local_date || '',
-              site: a?.pain_site || null,
-              soreness: a?.soreness ?? null,
-            }))
-            .filter((x) => x.date && inRange(x.date) && (x.site || x.soreness != null));
-          const marks = store
-            .dedupeBy(store.readAll('calendar_marks', dev), (m) => m.date)
-            .filter((m) => inRange(m.date));
-          return store.json(res, 200, {
-            from,
-            to,
-            runs,
-            marks,
-            pain,
-            events: queue.handleEventsGet(u.searchParams).events.filter((e) => inRange(e.date)),
-            plans: queue.handlePlansGet(u.searchParams).plans,
-            sessions: aiPlanner.sessionsInRange(dev, from, to),
-            session_done: aiPlanner.sessionDoneRows(dev).filter((r) => r.done),
-            schedules: queue.handleSchedulesGet(u.searchParams).schedules,
-          });
-        }).catch((e) => store.json(res, 500, { error: e.message }));
+        // One payload builder for REST and MCP (device resolved inside).
+        return calendarPayload
+          .buildCalendar(u.searchParams.get('device'), from, to)
+          .then((payload) => store.json(res, 200, payload))
+          .catch((e) => store.json(res, 500, { error: e.message }));
       }
       default: return store.json(res, 404, { error: 'unknown endpoint' });
     }

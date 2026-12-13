@@ -72,40 +72,62 @@ function append(kind, device, rows) {
   return rows.length;
 }
 
+const CHUNK_BYTES = 1 << 20;
+
+/**
+ * Stream a JSONL file line by line. The workouts archive is 360 MB; reading it
+ * with readFileSync('utf8') built one giant JS string and was the reason a cold
+ * percentiles call peaked near 700 MB RSS.
+ */
+function forEachLine(file, cb) {
+  if (!fs.existsSync(file)) return;
+  const fd = fs.openSync(file, 'r');
+  const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+  let carry = '';
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, CHUNK_BYTES, null);
+      if (n <= 0) break;
+      carry += buf.toString('utf8', 0, n);
+      let nl;
+      while ((nl = carry.indexOf(NL)) >= 0) {
+        const t = carry.slice(0, nl).trim();
+        carry = carry.slice(nl + 1);
+        if (t) cb(t);
+      }
+    }
+    const tail = carry.trim();
+    if (tail) cb(tail);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function readAll(kind, device) {
   const f = fileFor(kind, device);
   if (!fs.existsSync(f)) return [];
   const out = [];
-  for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
+  forEachLine(f, (t) => {
     try {
       const rec = unseal(t);
       if (rec) out.push(rec);
     } catch (_) {}
-  }
+  });
   return out;
 }
 
 /**
  * Like readAll, but drops heavy keys per record (default: 1 Hz `track`).
- * Peak memory stays near one decoded line instead of the whole payload.
+ * Unsealing stays per line so the archive size never lands in one string.
  */
 function readAllProjected(kind, device, dropKeys = ['track']) {
   const f = fileFor(kind, device);
   if (!fs.existsSync(f)) return [];
   const out = [];
-  const raw = fs.readFileSync(f, 'utf8');
-  let start = 0;
-  while (start < raw.length) {
-    let end = raw.indexOf('\n', start);
-    if (end < 0) end = raw.length;
-    const t = raw.slice(start, end).trim();
-    start = end + 1;
-    if (!t) continue;
+  forEachLine(f, (t) => {
     try {
       const rec = unseal(t);
-      if (!rec) continue;
+      if (!rec) return;
       for (const k of dropKeys) {
         if (k === 'track') {
           rec.track_len = Array.isArray(rec.track) ? rec.track.length : 0;
@@ -126,6 +148,7 @@ function readAllProjected(kind, device, dropKeys = ['track']) {
           if (hrN > 0) {
             rec.hr_sum = hrSum;
             rec.hr_n = hrN;
+          }
           // Richness: points carrying ANY per-point stream, so a later sync
           // that adds cadence/stride/speed beats the same-length row.
           let richN = 0;
@@ -140,13 +163,12 @@ function readAllProjected(kind, device, dropKeys = ['track']) {
             }
           }
           rec.rich_n = richN;
-          }
         }
         delete rec[k];
       }
       out.push(rec);
     } catch (_) {}
-  }
+  });
   return out;
 }
 
@@ -154,20 +176,13 @@ function readAllProjected(kind, device, dropKeys = ['track']) {
 function readWorkoutByNumber(device, number) {
   const f = fileFor('workouts', device);
   if (!fs.existsSync(f)) return null;
-  const raw = fs.readFileSync(f, 'utf8');
-  let start = 0;
   // A workout is appended several times (trackless summary first, then one row
   // per sync carrying the GPS track). Returning the first match returned the
   // trackless row, which silently blanked every downstream series. Keep the row
   // with the longest track.
   let best = null;
   let bestLen = -1;
-  while (start < raw.length) {
-    let end = raw.indexOf('\n', start);
-    if (end < 0) end = raw.length;
-    const t = raw.slice(start, end).trim();
-    start = end + 1;
-    if (!t) continue;
+  forEachLine(f, (t) => {
     try {
       const rec = unseal(t);
       if (rec && Number(rec.number) === Number(number)) {
@@ -178,7 +193,7 @@ function readWorkoutByNumber(device, number) {
         }
       }
     } catch (_) {}
-  }
+  });
   return best;
 }
 
@@ -556,12 +571,69 @@ function handleWorkouts(body) {
   };
 }
 
+/**
+ * One-off/incremental archive compaction: keep the richest copy of each
+ * workout. The app re-uploads every summary with its 1 Hz track, so 86 runs had
+ * become 480 rows / 362 MB and every cold read paid for all of them.
+ */
+function compactWorkouts(device) {
+  const f = fileFor('workouts', device);
+  if (!fs.existsSync(f)) return { kept: 0, before_rows: 0, after_bytes: 0 };
+  const best = new Map();
+  let beforeRows = 0;
+  const score = (rec) => {
+    const zones = Array.isArray(rec.zoneSeconds) && rec.zoneSeconds.length ? 1e9 : 0;
+    const len = Array.isArray(rec.track) ? rec.track.length : 0;
+    let rich = 0;
+    if (Array.isArray(rec.track)) {
+      for (const pt of rec.track) {
+        rich +=
+          (Number(pt && (pt.hr ?? pt.heartRate)) > 0 ? 1 : 0) +
+          (Number(pt && pt.cadence) > 0 ? 1 : 0) +
+          (Number(pt && pt.stride_mm) > 0 ? 1 : 0) +
+          (Number(pt && pt.gct_ms) > 0 ? 1 : 0) +
+          (Number(pt && (pt.spd ?? pt.speed)) > 0 ? 1 : 0);
+      }
+    }
+    return zones + len * 1000 + rich;
+  };
+  forEachLine(f, (t) => {
+    beforeRows++;
+    let rec;
+    try {
+      rec = unseal(t);
+    } catch (_) {
+      return;
+    }
+    if (!rec) return;
+    const key = `${rec.number}|${rec.startTime}`;
+    const s = score(rec);
+    const prev = best.get(key);
+    if (!prev || s >= prev.s) best.set(key, { s, rec });
+  });
+  const out = `${[...best.values()].map((v) => seal(v.rec)).join(NL)}${NL}`;
+  const tmp = `${f}.compact.tmp`;
+  fs.writeFileSync(tmp, out);
+  fs.renameSync(tmp, f);
+  return {
+    kept: best.size,
+    before_rows: beforeRows,
+    after_bytes: Buffer.byteLength(out),
+  };
+}
+
 function handleWorkoutsGet(q) {
   const device = q.get('device') || 'default';
   const limit = Math.min(Number(q.get('limit') || 100), 500);
-  const all = dedupeBy(readAll('workouts', device), (r) => r.number || r.startTime)
+  // Summaries only: hydrating a 1 Hz track per workout is what made a sync
+  // read hundreds of megabytes. Route/detail callers ask readWorkoutByNumber.
+  const all = dedupeBy(
+    readAllProjected('workouts', device),
+    (r) => r.number || r.startTime,
+  )
     .sort((a, b) => (a.startTime < b.startTime ? 1 : -1))
-    .slice(0, limit);
+    .slice(0, limit)
+    .map(({ track_len, has_track, hr_sum, hr_n, rich_n, ...rest }) => rest);
   return { device, count: all.length, workouts: all };
 }
 
@@ -683,6 +755,7 @@ module.exports = {
   readAllProjected,
   readJsonlForDevices,
   resolveDevice,
+  compactWorkouts,
   readWorkoutByNumber,
   append,
   dedupeBy,

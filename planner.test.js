@@ -318,6 +318,114 @@ test('prompt carries the season, last week and the athlete rule', () => {
   assert.ok(messages[0].content.includes('RACE CALENDAR'));
 });
 
+test('block phases map deterministically from the calendar', () => {
+  const weekStart = '2026-12-14';
+  const race = (date, extra = {}) => ({
+    id: 'ev-' + date,
+    name: 'Race',
+    date,
+    distance_km: 21.1,
+    priority: 'A',
+    target_time_s: 8400,
+    aimed_pace_s_km: 398,
+    ...extra,
+  });
+  assert.strictEqual(G.blockPhase(weekStart, []).phase, 'base');
+  assert.strictEqual(
+    G.blockPhase(weekStart, [race('2026-12-17')]).phase,
+    'race_week',
+  );
+  assert.strictEqual(
+    G.blockPhase(weekStart, [race('2026-12-24')]).phase,
+    'prep_taper',
+  );
+  assert.strictEqual(
+    G.blockPhase(weekStart, [race('2027-01-05')]).phase,
+    'peak',
+  );
+  assert.strictEqual(
+    G.blockPhase(weekStart, [race('2027-02-01')]).phase,
+    'build',
+  );
+  assert.strictEqual(
+    G.blockPhase(weekStart, [race('2027-06-01')]).phase,
+    'base',
+  );
+  const recovery = G.blockPhase(weekStart, [race('2026-12-10')]);
+  assert.strictEqual(recovery.phase, 'recovery');
+  assert.strictEqual(recovery.days_out, 4);
+});
+
+test('race week: half distance kept, training km capped, strength dropped', () => {
+  const event = {
+    id: 'ev-half',
+    name: 'Twincity Half',
+    date: '2026-12-17',
+    distance_km: 21.1,
+    priority: 'A',
+    target_time_s: 8400,
+    aimed_pace_s_km: 398,
+    predicted_pace_s_km: 393,
+    predicted_time_s: 8295,
+  };
+  const p = { ...prefs, min_rest_days: 1 };
+  const ctx = {
+    ...fakeCtx,
+    block_phase: 'race_week',
+    events: [event],
+    previous_month: { avg_km_4w: 20, needs_absorption_week: false },
+    current_week: { km: 12 },
+  };
+  const env = G.computeEnvelope(ctx, p);
+  assert.strictEqual(env.block_phase, 'race_week');
+  assert.strictEqual(env.race.index, 3);
+  assert.strictEqual(env.lower_body_strength, 'drop');
+  assert.strictEqual(env.calisthenics_per_week, 0);
+  assert.ok(env.non_race_km_cap > 0 && env.non_race_km_cap <= 9);
+
+  const plan = ai.deterministicPlan(ctx, env, p, ctx.weekStart);
+  const raceDay = plan.days[3];
+  const race = raceDay.sessions.find((x) => x.intensity === 'race');
+  assert.ok(race, 'race session missing');
+  assert.strictEqual(race.distance_km, 21.1);
+  assert.strictEqual(race.pace_band, "6'38\"-6'38\"/km");
+  const trainKm = plan.days.reduce(
+    (n, d) =>
+      n +
+      d.sessions
+        .filter((x) => x.type === 'run' && x.intensity !== 'race')
+        .reduce((m, x) => m + (Number(x.distance_km) || 0), 0),
+    0,
+  );
+  assert.ok(trainKm <= env.non_race_km_cap + 0.01, `train km ${trainKm}`);
+  assert.ok(
+    plan.days.every((d) => !d.sessions.some((x) => x.type === 'calisthenics')),
+    'race week must not carry the heavy block',
+  );
+  assert.ok(!plan.days[2].sessions.some((x) => x.type === 'calisthenics'));
+  assert.deepStrictEqual(ai.validatePlan(plan, env, p, ctx.weekStart).errors, []);
+});
+
+test('absorption week trims a build cap instead of adding volume', () => {
+  const ctx = {
+    ...fakeCtx,
+    block_phase: 'build',
+    events: [],
+    previous_month: { avg_km_4w: 20, needs_absorption_week: true },
+  };
+  const env = G.computeEnvelope(ctx, prefs);
+  assert.strictEqual(env.block_phase, 'build');
+  assert.ok(
+    Math.abs(env.max_weekly_km - 16) <= 0.11,
+    `expected ~16 km, got ${env.max_weekly_km}`,
+  );
+  const fresh = G.computeEnvelope(
+    { ...ctx, previous_month: { avg_km_4w: 20, needs_absorption_week: false } },
+    prefs,
+  );
+  assert.ok(fresh.max_weekly_km > env.max_weekly_km);
+});
+
 test('generate without API key falls back to deterministic and accepts into sessions', async () => {
   delete process.env.DEEPSEEK_API_KEY;
   const out = await ai.generate('PLANNER-TEST', { weekStart: '2026-12-14', force: true });
