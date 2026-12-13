@@ -244,6 +244,20 @@ test('validator rejects quality under easy_only and over-cap volume', () => {
   assert.ok(out.errors.some((e) => e.includes('easy_only')));
 });
 
+test('daily mobility never consumes a full rest day', () => {
+  const p = { ...prefs, min_rest_days: 2, mobility_mode: 'daily' };
+  const env = G.computeEnvelope(fakeCtx, p);
+  const plan = ai.deterministicPlan(fakeCtx, env, p, fakeCtx.weekStart);
+  const check = ai.validatePlan(plan, env, p, fakeCtx.weekStart);
+  assert.deepStrictEqual(check.errors, []);
+  const rest = plan.days.filter((d) => d.day_intensity === 'rest');
+  assert.ok(rest.length >= 2, `only ${rest.length} full rest days`);
+  for (const d of rest) {
+    assert.strictEqual(d.sessions.length, 1);
+    assert.strictEqual(d.sessions[0].type, 'rest');
+  }
+});
+
 test('generate without API key falls back to deterministic and accepts into sessions', async () => {
   delete process.env.DEEPSEEK_API_KEY;
   const out = await ai.generate('PLANNER-TEST', { weekStart: '2026-12-14', force: true });

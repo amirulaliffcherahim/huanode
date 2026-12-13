@@ -439,13 +439,17 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
         ...(calSlot ? { slot: calSlot } : {}),
       });
     }
+    // Mobility never buys a rest day: a full rest day stays empty, daily
+    // mobility or not. Rest is the rule the week is built on.
     const wantsMobility =
-      prefs.mobility_mode === 'daily' || (prefs.mobility_mode === 'post_run' && isRun);
+      (isRun || isCal) &&
+      (prefs.mobility_mode === 'daily' || (prefs.mobility_mode === 'post_run' && isRun));
     if (wantsMobility) {
-      // A third session would need a third slot; fold it into the run instead.
+      // A third session would need a third slot; fold it into the first one.
       const mobilityText =
         'Ankle rocks 2x10/side · calf isometrics 3x30s · hip openers 2x8/side (Milewski 2014)';
-      const openSlot = !sessions.length ? 'morning' : !isDouble ? (runSlot === 'morning' ? 'evening' : 'morning') : null;
+      const taken = sessions.map((s) => s.slot).filter(Boolean);
+      const openSlot = ['morning', 'evening'].find((sl) => !taken.includes(sl)) ?? null;
       if (openSlot) {
         sessions.push({
           type: 'mobility',
