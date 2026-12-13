@@ -277,23 +277,20 @@ function validatePlan(plan, env, prefs, weekStart) {
         }
       }
       if (s.type === 'calisthenics') calisthenics++;
-      if (split ? !SLOTS.includes(s.slot) : s.slot != null && !SLOTS.includes(s.slot)) {
+      const recoveryType = ['mobility', 'stretch'].includes(s.type);
+      if (!recoveryType && (split ? !SLOTS.includes(s.slot) : s.slot != null && !SLOTS.includes(s.slot))) {
         errors.push(`${d.date}: ${s.type} needs slot morning|evening`);
       }
-      if (s.slot === 'evening' && env.pm_finish_by) {
-        if (!s.finish_by) {
-          errors.push(`${d.date}: evening ${s.type} needs finish_by ${env.pm_finish_by}`);
-        } else if (s.finish_by !== env.pm_finish_by) {
-          errors.push(
-            `${d.date}: finish_by ${s.finish_by} must be ${env.pm_finish_by} (2.5-3 h before bed)`,
-          );
-        }
+      // finish_by and caffeine_allowed are derived constraints, not model
+      // choices: fill them rather than rejecting an otherwise valid week.
+      if (!recoveryType && s.slot === 'evening' && env.pm_finish_by) {
+        s.finish_by = env.pm_finish_by;
       }
-      if (s.caffeine_allowed === true && !C.sessionCaffeineAllowed(s.slot, s.intensity, {
-        policy: env.ergogenic_policy,
-        valley: Boolean(env.wave && env.wave.is_valley_week),
-      })) {
-        errors.push(`${d.date}: caffeine not allowed on this session`);
+      if (s.type !== 'rest') {
+        s.caffeine_allowed = C.sessionCaffeineAllowed(s.slot, s.intensity, {
+          policy: env.ergogenic_policy,
+          valley: Boolean(env.wave && env.wave.is_valley_week),
+        });
       }
     }
     // Double day: two sessions cannot share a slot, and two heavy sessions in
@@ -1037,11 +1034,49 @@ function buildMessages(ctx, env, prefs, violations) {
     must_use_dates: DAY_ORDER.map((d, i) => dayDate(ctx.weekStart, i)),
     retry_violations: violations || null,
   };
+  const lockedLabels = prefs.rest_days || [];
+  const minRestTarget = Math.max(1, Number(env.min_rest_days) || 1);
+  const unlockedLabels = G.DAYS.filter((d) => !lockedLabels.includes(d));
+  const extraRest = Math.max(
+    0,
+    Math.min(
+      Math.max(lockedLabels.length, minRestTarget) - lockedLabels.length,
+      unlockedLabels.length - 3,
+    ),
+  );
+  const restLabels = new Set([
+    ...lockedLabels,
+    ...unlockedLabels.slice(unlockedLabels.length - extraRest),
+  ]);
+  if (env.race && env.block_phase === 'race_week' && ctx.weekStart) {
+    const raceIdx = G.DAYS.findIndex((_, i) => dayDate(ctx.weekStart, i) === env.race.date);
+    if (raceIdx > 0) restLabels.add(G.DAYS[raceIdx - 1]);
+    restLabels.add(G.DAYS[0]);
+  }
+  const restDates = G.DAYS
+    .map((label, i) => ({ label, i }))
+    .filter((x) => restLabels.has(x.label))
+    .map((x) => dayDate(ctx.weekStart, x.i));
+  const skeletonPlan = deterministicPlan(ctx, env, prefs, ctx.weekStart);
+  const skeleton = skeletonPlan.days.map((d) => ({
+    date: d.date,
+    day_intensity: d.day_intensity,
+    sessions: d.sessions.map((x) => ({
+      type: x.type,
+      slot: x.slot || null,
+      intensity: x.intensity || null,
+      distance_km: x.distance_km ?? null,
+    })),
+  }));
   const hardRules = [
+    'SKELETON (copy these days, session types, slots and counts exactly; you may rewrite titles/details): ' +
+      JSON.stringify(skeleton),
     `COUNTS: exactly ${env.runs_per_week} runs, ${env.calisthenics_per_week} strength and at least ${env.min_rest_days} full rest day(s); double days only with the AM/PM split.`,
     `RUNS: exactly ${env.runs_per_week} run days (no more, no fewer).`,
     `STRENGTH: exactly ${env.calisthenics_per_week} calisthenics days.`,
-    `MOBILITY: ${prefs.mobility_mode === 'daily' ? 'a mobility session on EVERY non-rest day' : 'a mobility session on every run day'}.`,
+    `MOBILITY: ${prefs.mobility_mode === 'daily' ? 'a mobility session on EVERY training day (not on rest days)' : 'a mobility session on every run day'}; mobility needs no slot or finish_by.`,
+    `FULL REST (sessions: [] exactly, ZERO sessions — no run, no strength, no mobility): ${restDates.join(', ') || 'at least ' + minRestTarget + ' day(s)'}.`,
+    `COUNTS: exactly ${env.runs_per_week} runs and ${env.calisthenics_per_week} strength over ${env.active_days} active days; strength pairs on a run day ONLY in the opposite AM/PM slot.`,
     env.race ? 'RACE DAY: the race day also needs its mobility session, and exactly the target number of runs in total.' : null,
     'STRENGTH PLACEMENT: never on an easy or long run day; only on a standalone day or a quality-run day.',
     `REST: at least ${env.min_rest_days} full rest day(s); locked: ${(prefs.rest_days || []).join(', ') || 'none'}.`,
@@ -1138,6 +1173,35 @@ async function generate(device, opts = {}) {
           errors = check.errors;
           violations = check.errors;
         }
+        // Append every attempt (ok or not) so failures can be diagnosed without
+        // guessing which rule the model broke.
+        try {
+          const dir = path.join(process.env.DATA_DIR || path.join(__dirname, 'data'), 'meta');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.appendFileSync(
+            path.join(dir, 'last-planner-attempts.jsonl'),
+            JSON.stringify({
+              at: new Date().toISOString(),
+              week: weekStart,
+              attempt: attempt + 1,
+              finish_reason: meta.finish_reason,
+              content_len: meta.content_len,
+              ok: check.ok,
+              errors: check.errors,
+              days: (candidate && Array.isArray(candidate.days) ? candidate.days : []).map((d, i) => ({
+                date: d.date || dayDate(weekStart, i),
+                day_intensity: d.day_intensity,
+                sessions: (d.sessions || []).map((x) => ({
+                  type: x.type,
+                  slot: x.slot || null,
+                  intensity: x.intensity || null,
+                  km: x.distance_km ?? null,
+                  finish_by: x.finish_by ?? null,
+                })),
+              })),
+            }) + String.fromCharCode(10),
+          );
+        } catch (_) {}
       } catch (e) {
         errors = [e.message];
       }

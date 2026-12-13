@@ -577,7 +577,10 @@ test('PM sessions carry the pre-bedtime finish_by and the validator enforces it'
     .find((s) => s.slot === 'evening');
   pm.finish_by = '22:45';
   const out = ai.validatePlan(broken, env, p, fakeCtx.weekStart);
-  assert.ok(out.errors.some((e) => e.includes('finish_by')));
+  // finish_by is derived, so the validator normalises it instead of failing.
+  assert.deepStrictEqual(out.errors, []);
+  const fixed = out.days.flatMap((d) => d.sessions).find((s) => s.slot === 'evening');
+  assert.strictEqual(fixed.finish_by, env.pm_finish_by);
 });
 
 test('generate without API key falls back to deterministic and accepts into sessions', async () => {
