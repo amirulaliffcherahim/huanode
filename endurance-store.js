@@ -383,6 +383,31 @@ async function buildWorkoutIndex(device = 'default') {
     };
   }
 
+  // 1b. Drop links to Strava activities that no longer exist. The index is
+  // rebuilt from the previous one, so a `sources.strava.id` written before the
+  // user deleted the run in Strava survives every rebuild and Run Detail keeps
+  // rendering a badge that opens a dead activity. Removing the source before
+  // the band pass also lets the band values (which the Strava pass shadows)
+  // repopulate the summary below.
+  const stravaSummaryKeys = [
+    'title', 'distance_m', 'moving_s', 'elapsed_s', 'elev_gain_m',
+    'avg_hr_bpm', 'max_hr_bpm', 'avg_cadence_spm', 'avg_pace_sec_per_km',
+  ];
+  const liveStrava = new Set(stravaRows.map((a) => String(a.id)));
+  for (const [cid, w] of Object.entries(workouts)) {
+    const sid = w.sources?.strava?.id;
+    if (!sid || liveStrava.has(String(sid))) continue;
+    delete w.sources.strava;
+    for (const [k, v] of Object.entries(w.field_provenance || {})) {
+      if (v === 'strava') delete w.field_provenance[k];
+    }
+    if (w.sources.band) {
+      if (w.summary) for (const k of stravaSummaryKeys) delete w.summary[k];
+    } else {
+      delete workouts[cid];
+    }
+  }
+
   // 2. Ingest Band workouts
   for (const b of bandRows) {
     const startS = Number(b.startTime || 0);

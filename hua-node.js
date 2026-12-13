@@ -264,6 +264,13 @@ function fromFile(done) {
   });
 }
 
+/**
+ * Validity window of the six `HW_PGNSS_*` predicted-ephemeris blobs. Each file
+ * opens with an 84-slot index of `<u32 gpsSec, ...>` at 2-hour spacing, so the
+ * group only describes the sky for `[first, first + 168h]`.
+ */
+const { pgnssWindow } = require('./pgnss-window.js');
+
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, `http://localhost:${PORT}`);
 
@@ -931,14 +938,32 @@ const server = http.createServer((req, res) => {
       'HW_PGNSS_QZS',
       'HW_PGNSS_EXTRA',
     ];
-    const files = order.filter((n) => fs.existsSync(require('path').join(dir, `${n}.bin`)));
-    return store.json(res, 200, { files });
+    const win = pgnssWindow(dir);
+    // An expired window returns no files, so the app answers 1F/03 01=05 and
+    // the band falls back to the live RTCM 3.3 upload instead of trusting dead
+    // predicted ephemeris for 7 days.
+    const files = win.expired
+      ? []
+      : order.filter((n) => fs.existsSync(require('path').join(dir, `${n}.bin`)));
+    return store.json(res, 200, {
+      files,
+      expired: Boolean(win.expired),
+      window: win.from ? { from: win.from, to: win.to } : null,
+      reason: win.expired ? (win.reason || 'index window passed') : null,
+    });
   }
 
   if (u.pathname.startsWith('/api/pgnss/') && req.method === 'GET') {
     const name = decodeURIComponent(u.pathname.slice('/api/pgnss/'.length)).replace(/[^A-Za-z0-9_]/g, '');
     const fp = require('path').join(__dirname, 'pgnss', `${name}.bin`);
     if (!fs.existsSync(fp)) return store.json(res, 404, { error: 'pgnss file not found' });
+    const win = pgnssWindow(require('path').join(__dirname, 'pgnss'));
+    if (win.expired) {
+      return store.json(res, 409, {
+        error: 'pgnss window expired',
+        window: win.from ? { from: win.from, to: win.to } : null,
+      });
+    }
     const buf = fs.readFileSync(fp);
     res.writeHead(200, {
       'content-type': 'application/octet-stream',
