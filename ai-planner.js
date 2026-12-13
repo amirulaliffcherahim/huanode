@@ -361,9 +361,11 @@ function validatePlan(plan, env, prefs, weekStart) {
   }
   // Sunday -> Monday wrap is part of the week: a hard Sunday makes next Monday
   // hard too, so treat the seven days as a ring.
-  for (let i = 0; i < 7; i++) {
+  // A malformed plan can carry fewer than 7 days; validate what exists instead
+  // of throwing on facts[i] === undefined.
+  for (let i = 0; i < facts.length - (facts.length === 7 ? 0 : 1); i++) {
     const a = facts[i];
-    const b = facts[(i + 1) % 7];
+    const b = facts[(i + 1) % facts.length];
     if (a.quality.length && b.quality.length) {
       errors.push(
         `${days[i].date} and ${days[(i + 1) % 7].date}: back-to-back hard run days`,

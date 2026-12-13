@@ -426,6 +426,18 @@ test('absorption week trims a build cap instead of adding volume', () => {
   assert.ok(fresh.max_weekly_km > env.max_weekly_km);
 });
 
+test('a malformed short plan returns violations instead of throwing', () => {
+  const env = G.computeEnvelope(fakeCtx, prefs);
+  const out = ai.validatePlan(
+    { days: [{ date: '2026-12-14', sessions: [] }] },
+    env,
+    prefs,
+    fakeCtx.weekStart,
+  );
+  assert.strictEqual(out.ok, false);
+  assert.ok(out.errors.some((e) => e.includes('exactly 7 entries')));
+});
+
 test('valley week cuts volume even with positive TSB', () => {
   const ctx = {
     ...fakeCtx,
