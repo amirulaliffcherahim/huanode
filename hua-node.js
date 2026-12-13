@@ -499,10 +499,11 @@ const server = http.createServer((req, res) => {
       u.pathname === '/api/shoes') {
     // Only device-scoped routes need the param; /api/profile and /api/shoes are
     // global, and forcing them to send one broke profile reads.
+    // The app fetches a .fit without a device id; default resolution already
+    // picks the single band bucket, so requiring the param only broke downloads.
     const deviceScoped =
       u.pathname.startsWith('/api/analytics/') ||
-      u.pathname === '/api/metrics/series' ||
-      u.pathname.startsWith('/api/workouts/fit/');
+      u.pathname === '/api/metrics/series';
     if (deviceScoped && !u.searchParams.get('device')) {
       return store.json(res, 400, { error: 'device query param required' });
     }

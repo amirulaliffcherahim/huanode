@@ -9,6 +9,7 @@ const store = require('./health-store');
 const endurance = require('./endurance-store');
 const ai = require('./ai-planner');
 const queue = require('./sync-queue');
+const stravaPusher = require('./strava-pusher');
 
 const MAC = 'D8:CC:98:E7:18:77';
 
@@ -162,6 +163,28 @@ test('event writes reject impossible dates', () => {
   );
   const ok = queue.handleEventPost({ device: 'EV-DATE', name: 'Good', date: '2027-01-24' });
   assert.strictEqual(ok.date, '2027-01-24');
+});
+
+test('fit download works without a device param (app path)', async () => {
+  store.append('workouts', MAC, [
+    {
+      number: 99,
+      startTime: 1797200000,
+      endTime: 1797201800,
+      type: 1,
+      typeName: 'Outdoor run',
+      duration: 1800,
+      distance: 5000,
+      track: [{ ts: 1797200000, lat: 3.1, lon: 101.6, hr: 140 }, { ts: 1797200005, lat: 3.1001, lon: 101.6001, hr: 141 }],
+    },
+  ]);
+  endurance.invalidateRamCache();
+  const idx = await endurance.buildWorkoutIndex(MAC);
+  const cid = Object.keys(idx.workouts).find((k) => idx.workouts[k].sources?.band?.number === 99);
+  assert.ok(cid, 'band workout indexed');
+  const buf = await stravaPusher.buildWorkoutFit(cid, 'default');
+  assert.strictEqual(buf.slice(8, 12).toString(), '.FIT');
+  assert.ok(buf.length > 1024);
 });
 
 after(() => {

@@ -137,14 +137,18 @@ async function main() {
     // that is actually rendered, and ignore a stale CSS 'disabled' class while
     // the DOM button itself is enabled.
     let saveBtn = null;
-    const saveBtns = page.locator('button.save-and-view, button:has-text("Save & View")');
-    for (let i = 0; i < (await saveBtns.count()); i++) {
-      const cand = saveBtns.nth(i);
-      if (await cand.isVisible().catch(() => false)) {
-        saveBtn = cand;
-        break;
+    // Resolve the visible Save button on every poll: at upload time the preview
+    // (and therefore the button) does not exist yet, which is why a one-shot
+    // lookup always ended as no_save_button.
+    const visibleSave = async () => {
+      const btns = page.locator('button.save-and-view, button:has-text("Save & View")');
+      const n = await btns.count();
+      for (let i = 0; i < n; i++) {
+        const cand = btns.nth(i);
+        if (await cand.isVisible().catch(() => false)) return cand;
       }
-    }
+      return null;
+    };
 
     let state = 'polling';
     for (let i = 0; i < 45; i++) {
@@ -159,10 +163,11 @@ async function main() {
         state = 'duplicate';
         break;
       }
-      if (saveBtn && (await saveBtn.count())) {
-        const disabled = await saveBtn.isDisabled().catch(() => true);
-        const visible = await saveBtn.isVisible().catch(() => false);
-        if (visible && !disabled) {
+      const cand = await visibleSave();
+      if (cand) {
+        const disabled = await cand.isDisabled().catch(() => true);
+        if (!disabled) {
+          saveBtn = cand;
           state = 'ready';
           break;
         }
