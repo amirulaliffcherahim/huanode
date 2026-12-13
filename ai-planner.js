@@ -47,6 +47,11 @@ const DEFAULT_PREFS = {
   rest_days: [],
   available_minutes_weekday: 45,
   available_minutes_weekend: 90,
+  am_pm_split: true,
+  am_pm_order: 'auto',
+  min_rest_days: 1,
+  hard_days_hard: true,
+  custom_rule: '',
 };
 
 const DAY_ORDER = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -62,8 +67,20 @@ function prefsOf(device) {
   return { ...DEFAULT_PREFS, ...saved };
 }
 
+function sanitizePrefs(patch) {
+  const out = { ...(patch || {}) };
+  if ('min_rest_days' in out) out.min_rest_days = clampMinRest(out.min_rest_days);
+  if ('am_pm_order' in out && !['auto', 'run_am_strength_pm', 'strength_am_run_pm'].includes(out.am_pm_order)) {
+    out.am_pm_order = 'auto';
+  }
+  if ('am_pm_split' in out) out.am_pm_split = out.am_pm_split !== false;
+  if ('hard_days_hard' in out) out.hard_days_hard = out.hard_days_hard !== false;
+  if ('custom_rule' in out) out.custom_rule = String(out.custom_rule || '').slice(0, 160);
+  return out;
+}
+
 function savePrefs(device, patch) {
-  const prefs = { ...prefsOf(device), ...(patch || {}) };
+  const prefs = { ...prefsOf(device), ...sanitizePrefs(patch) };
   store.append('planner_prefs', device, [
     { id: 'prefs', prefs, updatedAt: Math.floor(Date.now() / 1000) },
   ]);
@@ -95,6 +112,44 @@ function dayDate(weekStart, idx) {
   return new Date(t).toISOString().slice(0, 10);
 }
 
+const EASY_INTENSITIES = ['easy', 'recovery', 'long_easy'];
+const SESSION_TYPES = ['run', 'calisthenics', 'mobility', 'stretch', 'rest'];
+const SLOTS = ['morning', 'evening'];
+const DAY_INTENSITIES = ['hard', 'easy', 'rest'];
+
+function isQualityRun(s) {
+  return s && s.type === 'run' && s.intensity && !EASY_INTENSITIES.includes(s.intensity);
+}
+
+function isHeavy(s) {
+  return Boolean(s) && (s.type === 'calisthenics' || isQualityRun(s));
+}
+
+/** Day-level facts shared by the validator, the fallback and the UI. */
+function dayFacts(day) {
+  const sessions = ((day && day.sessions) || []).filter((s) => s && s.type !== 'rest');
+  const runs = sessions.filter((s) => s.type === 'run');
+  const quality = runs.filter(isQualityRun);
+  const easyRuns = runs.filter((s) => !isQualityRun(s));
+  const strength = sessions.filter((s) => s.type === 'calisthenics');
+  const intensity = !sessions.length
+    ? 'rest'
+    : quality.length || strength.length
+      ? 'hard'
+      : 'easy';
+  return { sessions, runs, quality, easyRuns, strength, intensity };
+}
+
+/** week-date-slot-type-idx, so a done tick survives a plan regeneration. */
+function sessionId(weekStart, date, slot, type, idx) {
+  return [weekStart, date, slot || 'any', type, idx].join('-');
+}
+
+function clampMinRest(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(1, Math.min(3, Math.round(n))) : 1;
+}
+
 /** Validate an LLM plan against the envelope. Returns errors + normalized plan. */
 function validatePlan(plan, env, prefs, weekStart) {
   const errors = [];
@@ -105,23 +160,45 @@ function validatePlan(plan, env, prefs, weekStart) {
   const days = (plan.days || []).map((d, i) => ({
     date: d.date || dayDate(weekStart, i),
     sessions: Array.isArray(d.sessions) ? d.sessions : [],
+    day_intensity: d.day_intensity,
   }));
 
+  const split = prefs.am_pm_split !== false && env.am_pm_split !== false;
+  const minRest = clampMinRest(env.min_rest_days != null ? env.min_rest_days : prefs.min_rest_days);
+  const facts = [];
+  const usedIds = new Map();
   let totalKm = 0;
   let runs = 0;
   let calisthenics = 0;
+  let fullRest = 0;
+
   for (const d of days) {
-    const dayName = DAY_ORDER[new Date(d.date + 'T00:00:00Z').getUTCDay() === 0 ? 6 : new Date(d.date + 'T00:00:00Z').getUTCDay() - 1];
+    const dow = new Date(d.date + 'T00:00:00Z').getUTCDay();
+    const dayName = DAY_ORDER[dow === 0 ? 6 : dow - 1];
+    const f = dayFacts(d);
+    facts.push(f);
+    if (!f.sessions.length) fullRest++;
+    if (d.day_intensity != null && !DAY_INTENSITIES.includes(d.day_intensity)) {
+      errors.push(`${d.date}: day_intensity must be hard|easy|rest`);
+    } else if (d.day_intensity != null && d.day_intensity !== f.intensity) {
+      errors.push(`${d.date}: day_intensity ${d.day_intensity} but the day is ${f.intensity}`);
+    }
     if ((prefs.rest_days || []).includes(dayName)) {
-      for (const s of d.sessions) {
+      for (const s of f.sessions) {
         if (s.type === 'run' || s.type === 'calisthenics') {
           errors.push(`${d.date} is a locked rest day but has ${s.type}`);
         }
       }
     }
-    for (const s of d.sessions) {
-      if (!['run', 'calisthenics', 'mobility', 'stretch', 'rest'].includes(s.type)) {
+    for (const s of f.sessions) {
+      if (!SESSION_TYPES.includes(s.type)) {
         errors.push(`${d.date}: unknown session type ${s.type}`);
+      }
+      if (s.session_id) {
+        if (usedIds.has(s.session_id)) {
+          errors.push(`${d.date}: duplicate session_id ${s.session_id}`);
+        }
+        usedIds.set(s.session_id, d.date);
       }
       if (s.type === 'run') {
         runs++;
@@ -130,13 +207,43 @@ function validatePlan(plan, env, prefs, weekStart) {
         if (km > env.max_single_run_km + 0.01) {
           errors.push(`${d.date}: run ${km} km exceeds single-run cap ${env.max_single_run_km}`);
         }
-        const quality = s.intensity && !['easy', 'recovery', 'long_easy'].includes(s.intensity);
-        if (env.intensity_gate === 'easy_only' && quality) {
+        if (env.intensity_gate === 'easy_only' && isQualityRun(s)) {
           errors.push(`${d.date}: quality run not allowed while intensity gate is easy_only`);
         }
       }
       if (s.type === 'calisthenics') calisthenics++;
+      if (split ? !SLOTS.includes(s.slot) : s.slot != null && !SLOTS.includes(s.slot)) {
+        errors.push(`${d.date}: ${s.type} needs slot morning|evening`);
+      }
     }
+    // Double day: two sessions cannot share a slot, and two heavy sessions in
+    // the same slot would just be one very hard morning.
+    if (f.sessions.length > 1) {
+      const bySlot = new Map();
+      for (const s of f.sessions) {
+        const slot = s.slot || 'any';
+        if (bySlot.has(slot)) {
+          errors.push(`${d.date}: two sessions in the ${slot} slot`);
+        } else {
+          bySlot.set(slot, s);
+        }
+      }
+      if (bySlot.size < f.sessions.length) {
+        const heavies = [...bySlot.values()].filter(isHeavy);
+        if (heavies.length > 1 && !split) {
+          errors.push(`${d.date}: two heavy sessions in one slot`);
+        }
+      }
+    }
+    // Hard days hard, easy days truly easy: heavy strength never rides an
+    // easy run day.
+    if (f.easyRuns.length && f.strength.length) {
+      errors.push(`${d.date}: easy run day carries heavy strength`);
+    }
+  }
+
+  if (fullRest < minRest) {
+    errors.push(`needs ${minRest} full rest day(s), has ${fullRest}`);
   }
   if (totalKm > env.max_weekly_km + 0.01) {
     errors.push(`weekly run volume ${totalKm.toFixed(1)} km exceeds cap ${env.max_weekly_km}`);
@@ -147,73 +254,137 @@ function validatePlan(plan, env, prefs, weekStart) {
   if (calisthenics < env.calisthenics_per_week) {
     errors.push(`expected ${env.calisthenics_per_week} calisthenics days, got ${calisthenics}`);
   }
+  // Sunday -> Monday wrap is part of the week: a hard Sunday makes next Monday
+  // hard too, so treat the seven days as a ring.
+  for (let i = 0; i < 7; i++) {
+    const a = facts[i];
+    const b = facts[(i + 1) % 7];
+    if (a.quality.length && b.quality.length) {
+      errors.push(
+        `${days[i].date} and ${days[(i + 1) % 7].date}: back-to-back hard run days`,
+      );
+    }
+  }
+
   return {
     ok: errors.length === 0,
     errors,
     totalKm: Math.round(totalKm * 10) / 10,
-    days,
+    days: days.map((d, i) => ({
+      date: d.date,
+      day_intensity: facts[i].intensity,
+      sessions: d.sessions.map((s, idx) => ({
+        ...s,
+        session_id: s.session_id || sessionId(weekStart, d.date, s.slot, s.type, idx),
+      })),
+    })),
   };
 }
-
 /** Deterministic plan used when there is no key or the model broke the rules. */
 function deterministicPlan(ctx, env, prefs, weekStart) {
-  const runs = [];
-  const quality = env.intensity_gate === 'easy_only' ? [] : env.quality_days;
-  const rest = prefs.rest_days || [];
-  const candidates = DAY_ORDER.map((d, i) => ({ d, i })).filter((x) => !rest.includes(x.d));
-  // Spread run days: prefer quality days, then evenly across the week.
-  // Interleave run and strength days instead of clumping all runs first:
-  // R C R C R C R patterns keep hard/easy alternation (Gabbett).
-  const runNeed = Math.min(env.runs_per_week, candidates.length);
-  const calNeed = Math.min(env.calisthenics_per_week, Math.max(0, candidates.length - runNeed));
-  const slots = candidates.map((c) => ({ ...c, role: null }));
-  const pattern = [];
-  let runsPlaced = 0;
-  let calsPlaced = 0;
-  for (let k = 0; k < slots.length && (runsPlaced < runNeed || calsPlaced < calNeed); k++) {
-    const wantRun =
-      runsPlaced < runNeed &&
-      (calsPlaced >= calNeed || runsPlaced <= calsPlaced);
-    if (wantRun) {
-      slots[k].role = 'run';
-      runsPlaced++;
-    } else if (calsPlaced < calNeed) {
-      slots[k].role = 'calisthenics';
-      calsPlaced++;
-    }
-  }
-  // Quality days must be run days: promote or swap when the pattern disagrees.
+  const lockedRest = prefs.rest_days || [];
+  const minRest = clampMinRest(env.min_rest_days != null ? env.min_rest_days : prefs.min_rest_days);
+  const restTarget = Math.max(
+    lockedRest.length,
+    minRest,
+    Number(env.rest_target) || 0,
+  );
+  const split = prefs.am_pm_split !== false;
+  const order = ['run_am_strength_pm', 'strength_am_run_pm'].includes(prefs.am_pm_order)
+    ? prefs.am_pm_order
+    : 'auto';
+  const quality = env.intensity_gate === 'easy_only'
+    ? []
+    : (env.quality_days || []).filter((q) => !lockedRest.includes(q));
+
+  // Rest days: the locked ones, then the extras at the end of the week so the
+  // long run is always followed by a full rest day.
+  const unlocked = DAY_ORDER.map((d, i) => ({ d, i })).filter((x) => !lockedRest.includes(x.d));
+  const extraRest = Math.max(0, Math.min(restTarget - lockedRest.length, unlocked.length - 3));
+  const restIdx = new Set(unlocked.slice(unlocked.length - extraRest).map((x) => x.i));
+  const active = unlocked.filter((x) => !restIdx.has(x.i));
+  const runsWant = Math.min(Math.max(1, Number(env.runs_per_week) || 1), active.length);
+
+  // Run days: quality days first, then spread the rest evenly.
+  const runIdx = new Set();
   for (const q of quality) {
-    const idx = slots.findIndex((s) => s.d === q);
-    if (idx < 0 || slots[idx].role === 'run') continue;
-    const swap = slots.findIndex((s) => s.role === 'run');
-    if (swap >= 0) {
-      slots[swap].role = 'calisthenics';
-      slots[idx].role = 'run';
-    }
+    const c = active.find((x) => x.d === q);
+    if (c && runIdx.size < runsWant) runIdx.add(c.i);
   }
-  const chosen = slots.filter((s) => s.role === 'run');
-  const longIdx = chosen[chosen.length - 1]?.i ?? 6;
+  const free = active.filter((x) => !runIdx.has(x.i));
+  while (runIdx.size < runsWant && free.length) {
+    // Greedy farthest-point: keep run days apart instead of clustering them.
+    let best = 0;
+    let bestGap = -1;
+    for (let k = 0; k < free.length; k++) {
+      const i = free[k].i;
+      let dist = 7;
+      for (const j of runIdx) {
+        const d = Math.min(Math.abs(i - j), 7 - Math.abs(i - j));
+        if (d < dist) dist = d;
+      }
+      if (dist > bestGap) {
+        bestGap = dist;
+        best = k;
+      }
+    }
+    runIdx.add(free.splice(best, 1)[0].i);
+  }
+  // The long run closes the active block; the next day is rest by construction.
+  const lastActive = active[active.length - 1];
+  if (lastActive && !runIdx.has(lastActive.i)) {
+    const drop = [...runIdx].sort((a, b) => a - b).pop();
+    if (drop != null) runIdx.delete(drop);
+    runIdx.add(lastActive.i);
+  }
+  const longI = lastActive ? lastActive.i : 6;
+  // Two quality runs side by side (Sunday wraps onto Monday) are not a plan:
+  // keep the earlier one, the other stays an easy run.
+  const qualityDays = [...runIdx]
+    .filter((i) => quality.includes(DAY_ORDER[i]))
+    .sort((a, b) => a - b);
+  const keptQuality = new Set();
+  for (const i of qualityDays) {
+    const tooClose = [...keptQuality].some((k) => (k + 1) % 7 === i || (i + 1) % 7 === k);
+    if (!tooClose) keptQuality.add(i);
+  }
+  const isQualityDay = (i) => keptQuality.has(i);
+
+  // Calisthenics: standalone days first, then hard run days (hard days hard).
+  // The long run is easy, so it can never host the heavy block.
+  const qualityRunDays = [...runIdx].filter(isQualityDay).filter((i) => i !== longI);
+  const standalone = active.filter((x) => !runIdx.has(x.i));
+  const calWant = Math.min(
+    Math.max(0, Number(env.calisthenics_per_week) || 0),
+    standalone.length + qualityRunDays.length,
+  );
+  const calIdx = new Set(standalone.slice(0, calWant).map((x) => x.i));
+  for (const i of qualityRunDays) {
+    if (calIdx.size >= calWant) break;
+    calIdx.add(i);
+  }
+
   // Floor, never round up: 4 runs at 6.75 must not report 27.2 vs a 27 cap.
   const perRun = Math.max(
     2,
-    Math.floor((env.max_weekly_km / Math.max(1, chosen.length)) * 10) / 10,
+    Math.floor((env.max_weekly_km / Math.max(1, runIdx.size)) * 10) / 10,
   );
-
-  const calisthenicsDays = slots.filter((s) => s.role === 'calisthenics');
 
   const days = DAY_ORDER.map((label, i) => {
     const date = dayDate(weekStart, i);
     const sessions = [];
-    const isRun = chosen.some((c) => c.i === i);
+    const isRun = runIdx.has(i);
+    const isCal = calIdx.has(i);
+    const isDouble = isRun && isCal;
+    const isQuality = isRun && isQualityDay(i) && i !== longI;
+    const isLong = isRun && i === longI;
+    const runSlot = split ? (isDouble && order === 'strength_am_run_pm' ? 'evening' : 'morning') : null;
+    const calSlot = split ? (isDouble && order === 'strength_am_run_pm' ? 'morning' : 'evening') : null;
+
     if (isRun) {
-      const isQuality = quality.includes(label);
-      const isLong = i === longIdx && !isQuality;
-      // Long run takes what is left of the weekly cap after the other runs,
-      // never a fixed 45 % that could push the total over the envelope.
       const remaining = Math.max(
         2,
-        Math.floor((env.max_weekly_km - perRun * (chosen.length - 1)) * 10) / 10,
+        Math.floor((env.max_weekly_km - perRun * (runIdx.size - 1)) * 10) / 10,
       );
       const km = isLong
         ? Math.min(env.max_single_run_km, remaining)
@@ -221,7 +392,13 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
       sessions.push({
         type: 'run',
         title: isQuality ? 'Quality session' : isLong ? 'Long easy run' : 'Easy aerobic run',
-        intensity: env.intensity_gate === 'easy_only' ? 'easy' : isLong ? 'long_easy' : isQuality ? 'threshold' : 'easy',
+        intensity: env.intensity_gate === 'easy_only'
+          ? 'easy'
+          : isLong
+            ? 'long_easy'
+            : isQuality
+              ? 'threshold'
+              : 'easy',
         duration_min: Math.round(km * 7),
         distance_km: km,
         pace_band: isQuality
@@ -233,95 +410,93 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
         rationale: isQuality
           ? 'Seiler: keep hard work to ~20% of the week and away from long-run day.'
           : 'Easy volume builds aerobic base without adding strain (Seiler 80/20).',
-        evidence_ref: isQuality ? 'Seiler 2010' : 'Seiler 2010',
+        evidence_ref: 'Seiler 2010',
+        ...(runSlot ? { slot: runSlot } : {}),
       });
     }
-    const isCal = calisthenicsDays.some((c) => c.i === i);
     if (isCal) {
-      const split = prefs.calisthenics_split || 'skill_strength';
+      const calSplit = prefs.calisthenics_split || 'skill_strength';
       sessions.push({
         type: 'calisthenics',
         title:
-          split === 'skill_strength'
+          calSplit === 'skill_strength'
             ? 'Skill + strength (planche, handstand, BSS)'
-            : split === 'upper_lower'
+            : calSplit === 'upper_lower'
               ? 'Upper / lower strength'
-              : split === 'ppl'
+              : calSplit === 'ppl'
                 ? 'Push / pull / legs'
                 : 'Full body strength',
         intensity: 'strength',
-        duration_min: 35,
+        duration_min: isDouble ? 30 : 35,
         details:
-          split === 'skill_strength'
+          calSplit === 'skill_strength'
             ? 'Planche lean 4x20s · wall handstand 4x30s + 3 freestanding attempts · L-sit 4x10s · Bulgarian split squat 3x5/leg (tempo 3-1-1) · weighted pull-up 4x3-5'
             : '3-5 reps per set, 3-4 working sets, 2 min rest, leave 2 reps in reserve',
-        rationale: 'Cook/Silbernagel: heavy-slow progressive loading beats high-rep burnouts.',
-        evidence_ref: 'Cook & Silbernagel',
+        rationale: isDouble
+          ? 'Gabbett: stack strength after the hard run so easy days stay easy.'
+          : 'Cook/Silbernagel: heavy-slow progressive loading beats high-rep burnouts.',
+        evidence_ref: isDouble ? 'Gabbett 2016' : 'Cook & Silbernagel',
+        ...(calSlot ? { slot: calSlot } : {}),
       });
     }
-    if (prefs.mobility_mode === 'daily' || (prefs.mobility_mode === 'post_run' && isRun)) {
-      sessions.push({
-        type: 'mobility',
-        title: prefs.mobility_mode === 'daily' ? 'Daily 10 min mobility' : 'Post-run mobility',
-        intensity: 'recovery',
-        duration_min: 10,
-        details: 'Ankle rocks 2x10/side · calf isometrics 3x30s · hip openers 2x8/side',
-        rationale: 'Milewski: keep mobility/bodywork when trimming load; tendon isometrics help.',
-        evidence_ref: 'Milewski 2014',
-      });
+    const wantsMobility =
+      prefs.mobility_mode === 'daily' || (prefs.mobility_mode === 'post_run' && isRun);
+    if (wantsMobility) {
+      // A third session would need a third slot; fold it into the run instead.
+      const mobilityText =
+        'Ankle rocks 2x10/side · calf isometrics 3x30s · hip openers 2x8/side (Milewski 2014)';
+      const openSlot = !sessions.length ? 'morning' : !isDouble ? (runSlot === 'morning' ? 'evening' : 'morning') : null;
+      if (openSlot) {
+        sessions.push({
+          type: 'mobility',
+          title: prefs.mobility_mode === 'daily' ? 'Daily 10 min mobility' : 'Post-run mobility',
+          intensity: 'recovery',
+          duration_min: 10,
+          details: mobilityText,
+          rationale: 'Milewski: keep mobility/bodywork when trimming load.',
+          evidence_ref: 'Milewski 2014',
+          ...(split ? { slot: openSlot } : {}),
+        });
+      } else if (sessions.length) {
+        sessions[0].details = `${sessions[0].details} · mobility: ${mobilityText}`;
+      }
     }
-    if (!sessions.length) {
-      sessions.push({
+    const facts = dayFacts({ sessions });
+    const withIds = sessions.map((s, idx) => ({
+      ...s,
+      session_id: sessionId(weekStart, date, s.slot, s.type, idx),
+    }));
+    if (!withIds.length) {
+      withIds.push({
         type: 'rest',
         title: 'Rest day',
         intensity: 'rest',
         duration_min: 0,
-        details: rest.includes(label) ? 'Locked rest day' : 'Full rest or easy walk',
+        details: lockedRest.includes(label) ? 'Locked rest day' : 'Full rest or easy walk',
         rationale: 'Recovery is where adaptation happens.',
         evidence_ref: 'Gabbett 2016',
+        session_id: sessionId(weekStart, date, null, 'rest', 0),
       });
     }
-    return { date, label, sessions };
+    return {
+      date,
+      label,
+      day_intensity: withIds.length && withIds[0].type === 'rest' ? 'rest' : facts.intensity,
+      sessions: withIds,
+    };
   });
-
-  // Too many runs and too few non-run days (5-6 runs, locked rest day): attach
-  // a short strength block to run days so the requested count is still met.
-  const caliShort = Math.max(
-    0,
-    env.calisthenics_per_week -
-      days.reduce(
-        (n, d) => n + d.sessions.filter((s) => s.type === 'calisthenics').length,
-        0,
-      ),
-  );
-  let added = 0;
-  for (const d of days) {
-    if (added >= caliShort) break;
-    if (!d.sessions.some((s) => s.type === 'run')) continue;
-    if (d.sessions.some((s) => s.type === 'calisthenics')) continue;
-    d.sessions.push({
-      type: 'calisthenics',
-      title: 'Short strength after run',
-      intensity: 'strength',
-      duration_min: 20,
-      details:
-        '2-3 sets: planche lean 3x15s · Bulgarian split squat 2x5/leg · pull-ups 2x4',
-      rationale: 'Gabbett: stack strength after the run so easy days stay easy.',
-      evidence_ref: 'Gabbett 2016',
-    });
-    added++;
-  }
 
   return {
     week_start: weekStart,
     coach_summary:
       `Deterministic plan: ${env.runs_per_week} runs, ${(env.max_weekly_km).toFixed(1)} km ceiling, ` +
-      `${env.intensity_gate === 'easy_only' ? 'easy only (pain/sleep gate)' : 'two quality days'}, ` +
-      `${env.calisthenics_per_week} skill-strength sessions.`,
+      `${env.intensity_gate === 'easy_only' ? 'easy only (pain/sleep gate)' : 'spaced quality days'}, ` +
+      `${env.calisthenics_per_week} skill-strength sessions, ${restTarget} full rest days.`,
     guardrails_applied: [
       `weekly cap ${env.max_weekly_km} km`,
       `single-run cap ${env.max_single_run_km} km`,
       env.intensity_gate === 'easy_only' ? 'easy only' : 'quality allowed',
+      `min rest days ${minRest}`,
       env.pain_guard ? `${env.pain_guard.site} protection` : null,
       env.deload_reason ? `deload: ${env.deload_reason}` : null,
     ].filter(Boolean),
@@ -439,6 +614,9 @@ function buildMessages(ctx, env, prefs, violations) {
       days_to_race: ctx.daysToRace,
     },
     preferences: prefs,
+    custom_rule: String(prefs.custom_rule || '').slice(0, 160) || null,
+    session_shape:
+      'every day has day_intensity hard|easy|rest; every session has session_id, and slot morning|evening when the day has two sessions',
     guardrails: env,
     week_start: ctx.weekStart,
     must_use_dates: DAY_ORDER.map((d, i) => dayDate(ctx.weekStart, i)),
@@ -528,7 +706,17 @@ async function generate(device, opts = {}) {
 
   if (!plan) {
     plan = deterministicPlan(ctx, env, prefs, weekStart);
-    if (errors.length) plan.clamp_reasons = errors;
+    // The fallback is held to the same rules as the model. If it ever fails
+    // them, the violations are recorded instead of being served silently.
+    const fallbackCheck = validatePlan(plan, env, prefs, weekStart);
+    const reasons = [...(errors || [])];
+    if (fallbackCheck.ok) {
+      plan = { ...plan, days: fallbackCheck.days };
+    } else {
+      reasons.push(...fallbackCheck.errors);
+      console.error('planner: deterministic fallback broke the envelope', fallbackCheck.errors);
+    }
+    if (reasons.length) plan.clamp_reasons = reasons;
   }
 
   const record = {

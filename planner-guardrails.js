@@ -169,7 +169,41 @@ function computeEnvelope(ctx, prefs = {}) {
 
   const intensityGate = painGate ? 'easy_only' : 'normal';
   const phase = racePhase(ctx.daysToRace);
-  const qualityDays = (prefs.quality_days || []).filter((d) => DAYS.includes(d));
+  const lockedRestDays = (prefs.rest_days || []).filter((d) => DAYS.includes(d));
+  // Rest is a contract, not a suggestion: at least min_rest_days full rest
+  // days, and locked rest days can only raise that floor.
+  const minRestDays = Math.max(
+    1,
+    Math.min(3, Math.round(Number(prefs.min_rest_days) || 1)),
+  );
+  const restTarget = Math.max(lockedRestDays.length, minRestDays);
+  const activeDays = Math.max(1, 7 - restTarget);
+  const qualityDays = (prefs.quality_days || [])
+    .filter((d) => DAYS.includes(d))
+    .filter((d) => !lockedRestDays.includes(d));
+  // Same rest layout the deterministic fallback builds: extra rest days sit at
+  // the end of the unlocked week, so the long run closes the active block.
+  const unlockedDays = DAYS.filter((d) => !lockedRestDays.includes(d));
+  const extraRestDays = Math.max(
+    0,
+    Math.min(restTarget - lockedRestDays.length, unlockedDays.length - 3),
+  );
+  const extraRestSet = new Set(
+    unlockedDays.slice(unlockedDays.length - extraRestDays),
+  );
+  const longRunDay = [...unlockedDays]
+    .filter((d) => !extraRestSet.has(d))
+    .pop();
+  const runsCap = Math.min(
+    Math.max(Number(prefs.runs_per_week) || 4, 2),
+    6,
+    activeDays,
+  );
+  // Heavy strength rides a standalone day or a hard run day. The long run is
+  // easy, so it can never host it.
+  const calHostDays = (intensityGate === 'easy_only' ? [] : qualityDays).filter(
+    (d) => !extraRestSet.has(d) && d !== longRunDay,
+  );
 
   return {
     max_weekly_km: cap,
@@ -191,16 +225,21 @@ function computeEnvelope(ctx, prefs = {}) {
       interval: ctx.paces.I.adjusted_sec_per_km,
     },
     quality_days: intensityGate === 'easy_only' ? [] : qualityDays,
-    // A locked rest day removes the slot, so the achievable counts shrink.
-    runs_per_week: Math.min(
-      Math.max(Number(prefs.runs_per_week) || 4, 2),
-      6,
-      7 - (prefs.rest_days || []).length,
-    ),
+    min_rest_days: minRestDays,
+    rest_target: restTarget,
+    active_days: activeDays,
+    am_pm_split: prefs.am_pm_split !== false,
+    am_pm_order: ['auto', 'run_am_strength_pm', 'strength_am_run_pm'].includes(prefs.am_pm_order)
+      ? prefs.am_pm_order
+      : 'auto',
+    hard_days_hard: prefs.hard_days_hard !== false,
+    // Rest days remove slots, so the achievable counts shrink with them. Heavy
+    // strength needs its own day or a hard run day (hard days hard).
+    runs_per_week: runsCap,
     calisthenics_per_week: Math.min(
       Math.max(Number(prefs.calisthenics_per_week) || 3, 0),
       5,
-      7 - (prefs.rest_days || []).length,
+      Math.max(0, activeDays - runsCap + calHostDays.length),
     ),
   };
 }

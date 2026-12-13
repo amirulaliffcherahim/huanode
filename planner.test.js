@@ -71,26 +71,141 @@ test('tight envelope: deterministic plan still respects the weekly cap', () => {
   assert.ok(check.totalKm <= env.max_weekly_km + 0.01, `${check.totalKm} > ${env.max_weekly_km}`);
 });
 
-test('deterministic week alternates run and strength days', () => {
+test('deterministic week spaces hard days and rests at least min_rest_days', () => {
   const env = G.computeEnvelope(fakeCtx, prefs);
   const plan = ai.deterministicPlan(fakeCtx, env, prefs, fakeCtx.weekStart);
-  const roles = plan.days.map((d) =>
-    d.sessions.some((s) => s.type === 'run')
-      ? 'run'
-      : d.sessions.some((s) => s.type === 'calisthenics')
-        ? 'strength'
-        : 'rest',
+  const check = ai.validatePlan(plan, env, prefs, fakeCtx.weekStart);
+  assert.deepStrictEqual(check.errors, []);
+  const easyIntensities = ['easy', 'recovery', 'long_easy'];
+  const quality = plan.days.map((d) =>
+    d.sessions.some(
+      (s) => s.type === 'run' && !easyIntensities.includes(s.intensity),
+    ),
   );
-  for (let i = 1; i < roles.length; i++) {
+  for (let i = 0; i < 7; i++) {
     assert.ok(
-      !(roles[i] === 'run' && roles[i - 1] === 'run'),
-      'two consecutive run days: ' + roles.join(','),
+      !(quality[i] && quality[(i + 1) % 7]),
+      'back-to-back quality run days: ' + quality.join(','),
     );
-    if (roles[i] === 'strength') {
-      assert.ok(roles[i - 1] === 'run', 'strength should follow a run: ' + roles.join(','));
-    }
   }
-  assert.strictEqual(roles[0], 'run');
+  const rest = plan.days.filter((d) => d.day_intensity === 'rest').length;
+  assert.ok(rest >= env.min_rest_days, `rest ${rest} < ${env.min_rest_days}`);
+  // Heavy strength is standalone or rides a hard run day, never an easy run day.
+  for (const d of plan.days) {
+    if (!d.sessions.some((s) => s.type === 'calisthenics')) continue;
+    const runs = d.sessions.filter((s) => s.type === 'run');
+    if (!runs.length) continue;
+    assert.ok(
+      runs.every((s) => !easyIntensities.includes(s.intensity)),
+      'strength rode an easy run day',
+    );
+  }
+});
+
+test('planner prefs default in and sanitise out-of-range input', () => {
+  const fresh = ai.prefsOf('PREFS-TEST');
+  assert.strictEqual(fresh.am_pm_split, true);
+  assert.strictEqual(fresh.am_pm_order, 'auto');
+  assert.strictEqual(fresh.min_rest_days, 1);
+  assert.strictEqual(fresh.hard_days_hard, true);
+  assert.strictEqual(fresh.custom_rule, '');
+  // A payload from the previous release must not wipe the new keys, and bad
+  // values are clamped instead of trusted.
+  ai.savePrefs('PREFS-TEST', {
+    runs_per_week: 5,
+    min_rest_days: 9,
+    custom_rule: 'x'.repeat(200),
+    am_pm_order: 'nonsense',
+    am_pm_split: false,
+  });
+  const p = ai.prefsOf('PREFS-TEST');
+  assert.strictEqual(p.runs_per_week, 5);
+  assert.strictEqual(p.min_rest_days, 3);
+  assert.strictEqual(p.custom_rule.length, 160);
+  assert.strictEqual(p.am_pm_order, 'auto');
+  assert.strictEqual(p.am_pm_split, false);
+  assert.strictEqual(p.quality_days.length, 2); // untouched legacy key
+});
+
+test('validator flags rest floor, duplicate slots and back-to-back quality', () => {
+  const tightPrefs = { ...prefs, min_rest_days: 2, am_pm_split: true };
+  const env = G.computeEnvelope(fakeCtx, tightPrefs);
+  const at = (i) =>
+    G.isoDate(
+      new Date(Date.parse(fakeCtx.weekStart + 'T00:00:00Z') + i * 86400000),
+    );
+  const run = (extra = {}) => ({
+    type: 'run',
+    title: 'Run',
+    intensity: 'easy',
+    duration_min: 30,
+    distance_km: 4,
+    slot: 'morning',
+    ...extra,
+  });
+  const plan = {
+    days: [
+      { date: at(0), sessions: [run({ intensity: 'threshold' })] },
+      { date: at(1), sessions: [run({ intensity: 'threshold' })] },
+      {
+        date: at(2),
+        sessions: [
+          run(),
+          { type: 'calisthenics', title: 'Strength', intensity: 'strength', slot: 'morning' },
+        ],
+      },
+      { date: at(3), sessions: [] },
+      { date: at(4), sessions: [] },
+      { date: at(5), sessions: [] },
+      { date: at(6), sessions: [] },
+    ],
+  };
+  const out = ai.validatePlan(plan, env, tightPrefs, fakeCtx.weekStart);
+  assert.ok(out.errors.some((e) => e.includes('back-to-back hard run days')));
+  assert.ok(out.errors.some((e) => e.includes('two sessions in the morning slot')));
+  assert.ok(out.errors.some((e) => e.includes('easy run day carries heavy strength')));
+  // Four full rest days satisfy a floor of two.
+  assert.ok(!out.errors.some((e) => e.includes('full rest')));
+
+  const thin = {
+    days: plan.days.map((d, i) => (i < 6 ? { ...d, sessions: [run()] } : d)),
+  };
+  const out2 = ai.validatePlan(thin, env, tightPrefs, fakeCtx.weekStart);
+  assert.ok(out2.errors.some((e) => e.includes('full rest day(s), has 1')));
+});
+
+test('deterministic double days carry distinct AM/PM slots and stable ids', () => {
+  for (const minRest of [1, 2, 3]) {
+    const p = {
+      ...prefs,
+      min_rest_days: minRest,
+      am_pm_split: true,
+      runs_per_week: 4,
+      calisthenics_per_week: 3,
+    };
+    const env = G.computeEnvelope(fakeCtx, p);
+    const plan = ai.deterministicPlan(fakeCtx, env, p, fakeCtx.weekStart);
+    const check = ai.validatePlan(plan, env, p, fakeCtx.weekStart);
+    assert.deepStrictEqual(check.errors, [], `min_rest ${minRest}: ${check.errors}`);
+    const rest = plan.days.filter((d) => d.day_intensity === 'rest').length;
+    assert.ok(rest >= minRest, `min_rest ${minRest}: only ${rest} rest days`);
+    const ids = new Set();
+    let sessions = 0;
+    for (const d of plan.days) {
+      for (const s of d.sessions) {
+        sessions++;
+        assert.ok(
+          s.session_id && s.session_id.startsWith(`${fakeCtx.weekStart}-${d.date}-`),
+          `bad session_id ${s.session_id}`,
+        );
+        ids.add(s.session_id);
+        if (d.sessions.length > 1 && s.type !== 'rest') {
+          assert.ok(['morning', 'evening'].includes(s.slot), 'double day without a slot');
+        }
+      }
+    }
+    assert.strictEqual(ids.size, sessions, 'session_id must be unique');
+  }
 });
 
 test('5-6 runs with a locked rest day still validate inside the cap', () => {
