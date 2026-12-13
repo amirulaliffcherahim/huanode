@@ -408,6 +408,9 @@ const server = http.createServer((req, res) => {
         const dev = u.searchParams.get('device') || 'default';
         return store.json(res, 200, { prefs: aiPlanner.prefsOf(dev) });
       }
+      case '/api/planner/health': {
+        return store.json(res, 200, aiPlanner.health());
+      }
       case '/api/planner/latest': {
         const dev = u.searchParams.get('device') || 'default';
         return store.json(res, 200, { plan: aiPlanner.latestPlan(dev) });
@@ -944,6 +947,7 @@ if (STRAVA_WATCH_MIN > 0) {
   require('./strava-watch').start({ intervalMs: STRAVA_WATCH_MIN * 60000 });
 }
 // Weekly planner cron: Sunday 12:00 Asia/Kuala_Lumpur, idempotent per week.
+log(`planner scheduler registered: next Sunday 12:00 MYT (${aiPlanner.health().next_tick_at})`);
 setInterval(() => {
   try {
     const devices = [...new Set(store

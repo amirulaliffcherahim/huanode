@@ -374,7 +374,14 @@ function handleState(q) {
   const lastSampleTs = samples.reduce((m, r) => Math.max(m, r.ts), 0);
   const lastSyncTs = samples.reduce((m, r) => Math.max(m, r.updated || r.ts), 0);
   const latestTotals = totals.sort((a, b) => (a.day < b.day ? 1 : -1))[0] || null;
-  return { device, lastSampleTs, lastSyncTs, latestTotals, sampleCount: samples.length };
+  return {
+    device,
+    lastSampleTs,
+    lastSyncTs,
+    latestTotals,
+    sampleCount: samples.length,
+    rss_mb: Math.round((process.memoryUsage().rss / 1048576) * 10) / 10,
+  };
 }
 
 /** 7-day rollup for the dashboard, computed server-side so the app stays thin. */

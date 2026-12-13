@@ -8,6 +8,8 @@
  */
 const science = require('./science');
 
+const risk = require('./risk');
+
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 function isoDate(d) {
@@ -35,7 +37,10 @@ async function buildContext(device, opts = {}) {
   const analytics = require('./analytics');
   const queue = require('./sync-queue');
 
-  const pmc = await endurance.getPmcResponse(30, device);
+  // One rollup shared by PMC and risk: two full archive reads used to push
+  // the worker past pm2's memory cap mid-generation.
+  const rollup = await endurance.buildDailyRollup(device);
+  const pmc = await endurance.getPmcResponse(30, device, rollup);
   const latest = pmc.latest_day || {};
   const days = pmc.series || [];
   const today = new Date();
@@ -100,9 +105,13 @@ async function buildContext(device, opts = {}) {
   const paces = science.vdotTrainingPaces(vdot).zones;
   const tsb = latest.pmc?.run_tsb ?? 0;
 
-  // Avoid a second buildDailyRollup here: pm2's 300 MB cap killed the worker
-  // mid-generation when both the PMC and the risk engine loaded the archive.
-  const safeMaxKm = null;
+  let safeMaxKm = null;
+  try {
+    const r = risk.computeRisk(rollup.days || [], {});
+    safeMaxKm = r.safe_max_km_today ?? null;
+  } catch (_) {
+    safeMaxKm = null;
+  }
 
   return {
     device,

@@ -371,6 +371,7 @@ async function callLLM(messages, key, model) {
     {
       model: model || process.env.DEEPSEEK_MODEL || 'deepseek-flash',
       messages,
+      thinking: { type: 'disabled' },
       response_format: { type: 'json_object' },
       temperature: 0.3,
       max_tokens: 8192,
@@ -555,7 +556,7 @@ async function generate(device, opts = {}) {
 function sessionDoneRows(device) {
   return store.dedupeBy(
     store.readAll('planner_session_done', device),
-    (r) => r.date + '|' + r.title,
+    (r) => r.session_id || r.date + '|' + r.title,
   );
 }
 
@@ -605,6 +606,36 @@ function dismiss(device) {
 }
 
 /** Sunday 12:00 Asia/Kuala_Lumpur, idempotent per week_start. */
+const PLANNER_STATE = {
+  last_tick_at: null,
+  last_week: null,
+  last_source: null,
+  last_error: null,
+};
+
+function nextSundayIso() {
+  // Sunday 12:00 MYT == Sunday 04:00 UTC. Computing it in local fields and
+  // then subtracting the offset keeps the ISO honest.
+  const now = new Date(Date.now() + 8 * 3600 * 1000);
+  const add = (7 - now.getUTCDay()) % 7 || 7;
+  const local = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + add,
+    12,
+  );
+  return new Date(local - 8 * 3600 * 1000).toISOString();
+}
+
+function health() {
+  return {
+    enabled: true,
+    has_api_key: Boolean(process.env.DEEPSEEK_API_KEY),
+    next_tick_at: nextSundayIso(),
+    ...PLANNER_STATE,
+  };
+}
+
 function cronTick(devices) {
   const now = new Date(Date.now() + 8 * 3600 * 1000);
   if (now.getUTCDay() !== 0 || now.getUTCHours() !== 12) return [];
@@ -635,5 +666,6 @@ module.exports = {
   accept,
   dismiss,
   cronTick,
+  health,
   buildMessages,
 };

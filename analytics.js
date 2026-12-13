@@ -505,7 +505,7 @@ function handleMetricSeries(q) {
       const b = byHour.get(h);
       const label = `${String(h).padStart(2, '0')}h`;
       if (!b) {
-        buckets.push({ label, detail: label, min: 0, avg: 0, max: 0, value: 0 });
+        buckets.push({ label, detail: label, min: 0, avg: 0, max: 0, value: 0, n: 0 });
         continue;
       }
       const avg = metric === 'steps' ? b.sum : Math.round(avg(b.vals));
