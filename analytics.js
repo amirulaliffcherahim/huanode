@@ -137,7 +137,9 @@ function handleAnalytics(q, opts = {}) {
   const dayCut7 = localDay(cutoff7);
   const d7 = daily.filter((d) => d.day >= dayCut7);
   const avgSteps7d = d7.length ? Math.round(avg(d7.map((d) => d.steps)) || 0) : 0;
-  const avgSteps28d = daily.length ? Math.round(avg(daily.map((d) => d.steps)) || 0) : 0;
+  // One week of data must not pose as a 28-day baseline.
+  const avgSteps28d =
+    daily.length >= 14 ? Math.round(avg(daily.map((d) => d.steps)) || 0) : null;
 
   // Sleep history: group contiguous stage minutes into nights (gap > 90 min),
   // named by wake-up morning (UTC+8). Resolve stage from raw status byte when
@@ -543,10 +545,13 @@ function handleMetricSeries(q) {
 
   // ---- daily buckets from the same rollup the dashboard uses ---------------
   const daysBack = period === '7d' ? 7 : period === '30d' ? 30 : 36500;
-  const cutoff = Math.floor(Date.now() / 1000) - daysBack * 86400;
+  // Strict local-calendar window: 7d = today-6 .. today (7 bars).
+  const startDay = localDay(
+    Math.floor(Date.now() / 1000) - (daysBack - 1) * 86400,
+  );
   const daily = new Map();
   for (const s of samples) {
-    if (s.ts < cutoff) continue;
+    if (period !== 'all' && localDay(s.ts) < startDay) continue;
     const d = localDay(s.ts);
     const v = pick(s);
     if (v == null) continue;
@@ -557,7 +562,7 @@ function handleMetricSeries(q) {
   }
   const totalsRows = store.dedupeBy(store.readAll('totals', device), (r) => r.day);
   for (const t of totalsRows) {
-    if (t.day < localDay(cutoff)) continue;
+    if (period !== 'all' && t.day < startDay) continue;
     if (metric === 'steps') {
       const row = daily.get(t.day) || { vals: [], sum: 0 };
       row.sum = Math.max(row.sum, t.steps || 0);
