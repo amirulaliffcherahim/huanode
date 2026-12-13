@@ -510,14 +510,14 @@ function handleMetricSeries(q) {
         buckets.push({ label, detail: label, min: 0, avg: 0, max: 0, value: 0, n: 0 });
         continue;
       }
-      const avg = metric === 'steps' ? b.sum : Math.round(avg(b.vals));
+      const hourAvg = metric === 'steps' ? b.sum : Math.round(avg(b.vals));
       buckets.push({
         label,
         detail: label,
         min: metric === 'steps' ? b.sum : Math.round(Math.min(...b.vals)),
-        avg: Math.round(avg),
+        avg: Math.round(hourAvg),
         max: metric === 'steps' ? b.sum : Math.round(Math.max(...b.vals)),
-        value: metric === 'steps' ? b.sum : Math.round(avg),
+        value: Math.round(hourAvg),
       });
     }
     const vals = [...byHour.values()];
