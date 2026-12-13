@@ -56,3 +56,33 @@ test('session done persists session_id and is exported to the calendar route', (
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
   } catch (_) {}
 });
+
+test('calendar reads agree for device=default and the MAC bucket', () => {
+  // Same resolution the /api/calendar + /api/planner routes use.
+  const read = (raw) => {
+    const dev = store.resolveDevice('workouts', raw || 'default');
+    return {
+      dev,
+      marks: store.dedupeBy(store.readAll('calendar_marks', dev), (m) => m.date),
+      sessions: ai.sessionsInRange(dev, '2026-12-01', '2026-12-31'),
+      done: ai.sessionDoneRows(dev).filter((r) => r.done),
+    };
+  };
+  store.append('workouts', MAC, [{ number: 8, startTime: 1796342000, type: 1, duration: 1800, distance: 4000, track: [] }]);
+  store.append('calendar_marks', MAC, [{ date: '2026-12-04', ran: true }]);
+  ai.setSessionDone(MAC, {
+    session_id: '2026-12-15-morning-run-1',
+    date: '2026-12-15',
+    title: 'Easy run',
+    done: true,
+  });
+  const viaDefault = read('default');
+  const viaMac = read(MAC);
+  // Bucket ids may differ in form (file names are sanitised) but must read the
+  // same rows.
+  assert.deepStrictEqual(viaDefault.marks, viaMac.marks);
+  assert.deepStrictEqual(viaDefault.sessions, viaMac.sessions);
+  assert.deepStrictEqual(viaDefault.done, viaMac.done);
+  assert.strictEqual(viaDefault.marks.length, 1);
+  assert.strictEqual(viaDefault.done.length, 1);
+});

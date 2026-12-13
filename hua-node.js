@@ -54,6 +54,13 @@ const RINEX_MAX_BYTES = Number(process.env.RINEX_MAX_BYTES || 7400); // match of
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
+/** One device id per request. Before the band MAC was known the app sent
+ *  `default`/`unknown`; those buckets do not exist here, so map them to the
+ *  bucket that holds the data. Runs, marks, sessions and done ticks then agree
+ *  whatever id the caller used. */
+function requestDevice(raw) {
+  return store.resolveDevice('workouts', raw || 'default');
+}
 /** Collect RTCM3 frames from a stream until we have >= minBytes. */
 function collectRtcm(stream, minBytes, timeoutMs, done) {
   const out = [];
@@ -288,7 +295,7 @@ const server = http.createServer((req, res) => {
       case '/api/health/state': return store.json(res, 200, store.handleState(u.searchParams));
       case '/api/health/summary': return store.json(res, 200, store.handleSummary(u.searchParams));
       case '/api/health/analytics': {
-        const dev = u.searchParams.get('device') || 'default';
+        const dev = requestDevice(u.searchParams.get('device'));
         // Same predictor as /api/analytics/pmc so the two endpoints cannot
         // disagree about race times.
         return endurance
@@ -327,7 +334,7 @@ const server = http.createServer((req, res) => {
   // ---------- sync command queue + run plans/schedules + events ----------
   if (u.pathname === '/api/workouts/list' && req.method === 'GET') {
     if (needsToken) return store.json(res, 401, { error: 'bad token' });
-    const dev = u.searchParams.get('device') || 'default';
+    const dev = requestDevice(u.searchParams.get('device'));
     const sport = u.searchParams.get('sport') || 'all';
     const limit = Math.min(Number(u.searchParams.get('limit') || 200), 500);
     return achievements
@@ -355,26 +362,26 @@ const server = http.createServer((req, res) => {
             case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulePost(body));
             case '/api/events': return store.json(res, 200, queue.handleEventPost(body));
             case '/api/planner/generate': {
-              const dev = body.device || u.searchParams.get('device') || 'default';
+              const dev = requestDevice(body.device || u.searchParams.get('device'));
               return aiPlanner
                 .generate(dev, { weekStart: body.week_start, force: body.force === true })
                 .then((out) => store.json(res, 200, out))
                 .catch((e) => store.json(res, 500, { error: e.message }));
             }
             case '/api/planner/session/done': {
-              const dev = body.device || u.searchParams.get('device') || 'default';
+              const dev = requestDevice(body.device || u.searchParams.get('device'));
               return store.json(res, 200, aiPlanner.setSessionDone(dev, body));
             }
             case '/api/planner/accept': {
-              const dev = body.device || u.searchParams.get('device') || 'default';
+              const dev = requestDevice(body.device || u.searchParams.get('device'));
               return store.json(res, 200, aiPlanner.accept(dev));
             }
             case '/api/planner/dismiss': {
-              const dev = body.device || u.searchParams.get('device') || 'default';
+              const dev = requestDevice(body.device || u.searchParams.get('device'));
               return store.json(res, 200, aiPlanner.dismiss(dev));
             }
             case '/api/planner/prefs': {
-              const dev = body.device || u.searchParams.get('device') || 'default';
+              const dev = requestDevice(body.device || u.searchParams.get('device'));
               return store.json(res, 200, { prefs: aiPlanner.savePrefs(dev, body.prefs || {}) });
             }
             case '/api/calendar/mark': {
@@ -388,7 +395,7 @@ const server = http.createServer((req, res) => {
                 note: body.note != null ? String(body.note).slice(0, 500) : null,
                 updatedAt: Math.floor(Date.now() / 1000),
               };
-              store.append('calendar_marks', body.device || 'default', [mark]);
+              store.append('calendar_marks', requestDevice(body.device), [mark]);
               return store.json(res, 200, { mark });
             }
             default: return store.json(res, 404, { error: 'unknown endpoint' });
@@ -405,20 +412,20 @@ const server = http.createServer((req, res) => {
       case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulesGet(u.searchParams));
       case '/api/events': return store.json(res, 200, queue.handleEventsGet(u.searchParams));
       case '/api/planner/prefs': {
-        const dev = u.searchParams.get('device') || 'default';
+        const dev = requestDevice(u.searchParams.get('device'));
         return store.json(res, 200, { prefs: aiPlanner.prefsOf(dev) });
       }
       case '/api/planner/health': {
         return store.json(res, 200, aiPlanner.health());
       }
       case '/api/planner/latest': {
-        const dev = u.searchParams.get('device') || 'default';
+        const dev = requestDevice(u.searchParams.get('device'));
         return store.json(res, 200, { plan: aiPlanner.latestPlan(dev) });
       }
       case '/api/calendar': {
         const from = u.searchParams.get('from') || '';
         const to = u.searchParams.get('to') || '';
-        const dev = u.searchParams.get('device') || 'default';
+        const dev = requestDevice(u.searchParams.get('device'));
         return endurance.buildWorkoutIndex(dev).then((idx) => {
           const inRange = (d) => d && (!from || d >= from) && (!to || d <= to);
           const runs = Object.entries(idx.workouts)
