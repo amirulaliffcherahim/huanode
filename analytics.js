@@ -247,7 +247,11 @@ function handleAnalytics(q, opts = {}) {
     else zoneMinutes7d.z5++;
   }
 
-  const vo2Max = Math.round(15.3 * (hrMax / Math.max(38, rhrEff)) * 10) / 10;
+  // Two different things used to share one key: the Uth-Sørensen resting-HR
+  // estimate and the run-calibrated VDOT. Keep VDOT as vo2 when the caller has
+  // it, and publish the estimate under its own name.
+  const vo2MaxUth = Math.round(15.3 * (hrMax / Math.max(38, rhrEff)) * 10) / 10;
+  const vo2Max = opts.vdot ? Math.round(Number(opts.vdot) * 10) / 10 : vo2MaxUth;
 
   // ---------- Race predictions ----------
   // One model only: run-calibrated VDOT (science.predictRaces) or the PMC
@@ -436,6 +440,7 @@ function handleAnalytics(q, opts = {}) {
     sleepNights,
     physiology: {
       vo2Max,
+      vo2_rhr_estimate: vo2MaxUth,
       hrMax,
       rhr: rhrEff,
       karvonenZones,

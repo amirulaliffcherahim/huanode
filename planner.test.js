@@ -3,6 +3,7 @@ const fs = require('fs');
 const assert = require('assert');
 const test = require('node:test');
 
+const store = require('./health-store');
 const G = require('./planner-guardrails');
 const ai = require('./ai-planner');
 
@@ -436,6 +437,40 @@ test('a malformed short plan returns violations instead of throwing', () => {
   );
   assert.strictEqual(out.ok, false);
   assert.ok(out.errors.some((e) => e.includes('exactly 7 entries')));
+});
+
+test('bedtime consistency wraps midnight and ignores naps', () => {
+  const at = (date, hhmm) => Date.parse(date + 'T' + hhmm + ':00+08:00') / 1000;
+  const nights = [
+    { date: '2026-12-10', startTs: at('2026-12-10', '23:30'), endTs: at('2026-12-10', '23:30') + 8 * 3600, asleep: 420 },
+    { date: '2026-12-11', startTs: at('2026-12-11', '00:15'), endTs: at('2026-12-11', '00:15') + 8 * 3600, asleep: 400 },
+    { date: '2026-12-12', startTs: at('2026-12-12', '23:45'), endTs: at('2026-12-12', '23:45') + 8 * 3600, asleep: 430 },
+    // A 20-minute afternoon nap is not a bedtime.
+    { date: '2026-12-13', startTs: at('2026-12-13', '13:44'), endTs: at('2026-12-13', '13:44') + 8 * 3600, asleep: 20 },
+  ];
+  const q = G.sleepQualityStats(nights, 7, '2026-12-13');
+  assert.ok(q.bedtime_consistency_sd_min < 30, 'wrapped SD ' + q.bedtime_consistency_sd_min);
+  assert.strictEqual(q.nights, 4);
+});
+
+test('dismissed dry-run weeks never block scheduled generation', () => {
+  const dev = 'CRON-TEST';
+  store.append('ai_weekly_plans', dev, [
+    { week_start: '2027-01-18', status: 'dismissed', source: 'deepseek' },
+  ]);
+  assert.strictEqual(ai.weekAlreadyPlanned(dev, '2027-01-18'), false);
+  store.append('ai_weekly_plans', dev, [
+    { week_start: '2027-01-18', status: 'draft', source: 'deepseek', created_at: 2 },
+  ]);
+  assert.strictEqual(ai.weekAlreadyPlanned(dev, '2027-01-18'), true);
+  store.append('ai_weekly_plans', dev, [
+    { week_start: '2027-01-18', status: 'dismissed', source: 'deepseek', created_at: 3 },
+  ]);
+  assert.strictEqual(
+    ai.weekAlreadyPlanned(dev, '2027-01-18'),
+    false,
+    'a newer dismissal frees the week',
+  );
 });
 
 test('valley week cuts volume even with positive TSB', () => {

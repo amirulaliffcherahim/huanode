@@ -130,6 +130,20 @@ function savePrefs(device, patch) {
   return prefs;
 }
 
+/** A week counts as planned only while a draft or accepted plan owns it. */
+function weekAlreadyPlanned(device, week) {
+  const rows = store
+    .readAll('ai_weekly_plans', device)
+    .filter((p) => p.week_start === week);
+  if (!rows.length) return false;
+  // The newest row for that week is the plan of record; a dismissed dry-run
+  // must not block the unattended cron from generating the real week.
+  const latest = rows.reduce((a, b) =>
+    (Number(b.created_at) || 0) >= (Number(a.created_at) || 0) ? b : a,
+  );
+  return latest.status !== 'dismissed';
+}
+
 function planRows(device) {
   return store.dedupeBy(store.readAll('ai_weekly_plans', device), (p) => p.week_start);
 }
@@ -1083,7 +1097,7 @@ function cronTick(devices) {
     const prefs = prefsOf(device);
     if (!prefs.enabled) continue;
     const week = G.nextMonday(new Date());
-    if (planRows(device).some((p) => p.week_start === week)) continue;
+    if (weekAlreadyPlanned(device, week)) continue;
     generate(device, { weekStart: week }).then(
       () => out.push({ device, week, ok: true }),
       (e) => out.push({ device, week, ok: false, error: e.message }),
@@ -1098,6 +1112,7 @@ module.exports = {
   prefsOf,
   savePrefs,
   latestPlan,
+  weekAlreadyPlanned,
   sessionsInRange,
   validatePlan,
   deterministicPlan,

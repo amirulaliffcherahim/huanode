@@ -448,11 +448,15 @@ function sleepQualityStats(nights, days, todayIso) {
   const asleep = rows.map((n) => Number(n.asleep) || 0);
   const total = asleep.reduce((a, b) => a + b, 0);
   const sum = (k) => rows.reduce((a, n) => a + (Number(n[k]) || 0), 0);
+  // Bedtime consistency only makes sense for real nights: a 20-minute nap at
+  // 13:44 is not a bedtime. Shift the clock at 18:00 so 23:30 and 00:30 are
+  // 60 minutes apart, never 1,380.
   const onsets = rows
-    .map((n) => minutesOfDay(n.startTs))
-    .map((m) => (m > 720 ? m - 1440 : m)); // nights start after noon
+    .filter((n) => (Number(n.asleep) || 0) >= 180)
+    .map((n) => ((minutesOfDay(n.startTs) - 1080 + 1440) % 1440))
+    .map((m) => (m > 720 ? m - 1440 : m));
   const avg = Math.round(total / rows.length);
-  const sd = stddev(onsets);
+  const sd = onsets.length >= 2 ? stddev(onsets) : null;
   const flag = avg < 360 ? 'debt' : sd != null && sd > 45 ? 'watch' : avg < 390 ? 'watch' : 'good';
   return {
     nights: rows.length,

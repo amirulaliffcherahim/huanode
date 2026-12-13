@@ -58,6 +58,23 @@ test('avgSteps28d stays null until 14 days of history', () => {
   assert.strictEqual(handleAnalytics(q({ device: dev, days: 30 })).baselines.avgSteps28d, 5000);
 });
 
+test('run-calibrated VDOT is the primary VO2; RHR estimate is labelled', () => {
+  const dev = 'VO2-TEST';
+  store.append('samples', dev, [
+    { ts: now - 3600, hr: 140, rhr: 52, spo2: 97, steps: 500 },
+    { ts: now - 86400, hr: 60, rhr: 52, spo2: 97, steps: 500 },
+  ]);
+  const out = handleAnalytics(
+    new URLSearchParams({ device: dev, days: '30' }),
+    { vdot: 30.5 },
+  );
+  assert.strictEqual(out.physiology.vo2Max, 30.5);
+  assert.ok(
+    typeof out.physiology.vo2_rhr_estimate === 'number',
+    'RHR estimate must still be published under its own key',
+  );
+});
+
 after(() => {
   try {
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
