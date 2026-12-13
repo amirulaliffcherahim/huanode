@@ -448,12 +448,21 @@ async function generate(device, opts = {}) {
     for (let attempt = 0; attempt < 2 && !plan; attempt++) {
       try {
         const candidate = await callLLM(buildMessages(ctx, env, prefs, violations), key);
+        // Models sometimes wrap the plan or key days by date; normalise both
+        // before validation instead of failing the whole week.
+        if (candidate && candidate.plan && !candidate.days) {
+          Object.assign(candidate, candidate.plan);
+        }
+        if (candidate && candidate.days && !Array.isArray(candidate.days)) {
+          candidate.days = Object.values(candidate.days);
+        }
         const check = validatePlan(candidate, env, prefs, weekStart);
         if (check.ok) {
           plan = { ...candidate, days: check.days };
           source = 'deepseek-flash';
         } else {
           errors = check.errors;
+          console.log("planner raw:", JSON.stringify(candidate).slice(0, 1500));
           violations = check.errors;
         }
       } catch (e) {
