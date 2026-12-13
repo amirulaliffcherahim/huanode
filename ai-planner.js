@@ -158,22 +158,41 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
   const rest = prefs.rest_days || [];
   const candidates = DAY_ORDER.map((d, i) => ({ d, i })).filter((x) => !rest.includes(x.d));
   // Spread run days: prefer quality days, then evenly across the week.
-  const chosen = [];
+  // Interleave run and strength days instead of clumping all runs first:
+  // R C R C R C R patterns keep hard/easy alternation (Gabbett).
+  const runNeed = Math.min(env.runs_per_week, candidates.length);
+  const calNeed = Math.min(env.calisthenics_per_week, Math.max(0, candidates.length - runNeed));
+  const slots = candidates.map((c) => ({ ...c, role: null }));
+  const pattern = [];
+  let runsPlaced = 0;
+  let calsPlaced = 0;
+  for (let k = 0; k < slots.length && (runsPlaced < runNeed || calsPlaced < calNeed); k++) {
+    const wantRun =
+      runsPlaced < runNeed &&
+      (calsPlaced >= calNeed || runsPlaced <= calsPlaced);
+    if (wantRun) {
+      slots[k].role = 'run';
+      runsPlaced++;
+    } else if (calsPlaced < calNeed) {
+      slots[k].role = 'calisthenics';
+      calsPlaced++;
+    }
+  }
+  // Quality days must be run days: promote or swap when the pattern disagrees.
   for (const q of quality) {
-    const hit = candidates.find((c) => c.d === q);
-    if (hit) chosen.push(hit);
+    const idx = slots.findIndex((s) => s.d === q);
+    if (idx < 0 || slots[idx].role === 'run') continue;
+    const swap = slots.findIndex((s) => s.role === 'run');
+    if (swap >= 0) {
+      slots[swap].role = 'calisthenics';
+      slots[idx].role = 'run';
+    }
   }
-  for (const c of candidates) {
-    if (chosen.length >= env.runs_per_week) break;
-    if (!chosen.includes(c)) chosen.push(c);
-  }
-  chosen.sort((a, b) => a.i - b.i);
+  const chosen = slots.filter((s) => s.role === 'run');
   const longIdx = chosen[chosen.length - 1]?.i ?? 6;
   const perRun = Math.max(2, Math.round((env.max_weekly_km / Math.max(1, chosen.length)) * 10) / 10);
 
-  const calisthenicsDays = candidates
-    .filter((c) => !chosen.some((r) => r.i === c.i))
-    .slice(0, env.calisthenics_per_week);
+  const calisthenicsDays = slots.filter((s) => s.role === 'calisthenics');
 
   const days = DAY_ORDER.map((label, i) => {
     const date = dayDate(weekStart, i);
@@ -436,6 +455,21 @@ async function generate(device, opts = {}) {
   };
   store.append('ai_weekly_plans', device, [record]);
   return { plan: record, cached: false };
+}
+
+function sessionDoneRows(device) {
+  return store.dedupeBy(
+    store.readAll('planner_session_done', device),
+    (r) => r.date + '|' + r.title,
+  );
+}
+
+function setSessionDone(device, { date, title, done }) {
+  if (!date || !title) return { ok: false, error: 'date and title required' };
+  store.append('planner_session_done', device, [
+    { date, title, done: done !== false, updatedAt: Math.floor(Date.now() / 1000) },
+  ]);
+  return { ok: true };
 }
 
 function accept(device) {

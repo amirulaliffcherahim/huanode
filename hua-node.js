@@ -361,6 +361,10 @@ const server = http.createServer((req, res) => {
                 .then((out) => store.json(res, 200, out))
                 .catch((e) => store.json(res, 500, { error: e.message }));
             }
+            case '/api/planner/session/done': {
+              const dev = body.device || u.searchParams.get('device') || 'default';
+              return store.json(res, 200, aiPlanner.setSessionDone(dev, body));
+            }
             case '/api/planner/accept': {
               const dev = body.device || u.searchParams.get('device') || 'default';
               return store.json(res, 200, aiPlanner.accept(dev));
@@ -448,6 +452,7 @@ const server = http.createServer((req, res) => {
             events: queue.handleEventsGet(u.searchParams).events.filter((e) => inRange(e.date)),
             plans: queue.handlePlansGet(u.searchParams).plans,
             sessions: aiPlanner.sessionsInRange(dev, from, to),
+            session_done: aiPlanner.sessionDoneRows(dev).filter((r) => r.done),
             schedules: queue.handleSchedulesGet(u.searchParams).schedules,
           });
         }).catch((e) => store.json(res, 500, { error: e.message }));

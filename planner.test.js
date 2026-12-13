@@ -71,6 +71,28 @@ test('tight envelope: deterministic plan still respects the weekly cap', () => {
   assert.ok(check.totalKm <= env.max_weekly_km + 0.01, `${check.totalKm} > ${env.max_weekly_km}`);
 });
 
+test('deterministic week alternates run and strength days', () => {
+  const env = G.computeEnvelope(fakeCtx, prefs);
+  const plan = ai.deterministicPlan(fakeCtx, env, prefs, fakeCtx.weekStart);
+  const roles = plan.days.map((d) =>
+    d.sessions.some((s) => s.type === 'run')
+      ? 'run'
+      : d.sessions.some((s) => s.type === 'calisthenics')
+        ? 'strength'
+        : 'rest',
+  );
+  for (let i = 1; i < roles.length; i++) {
+    assert.ok(
+      !(roles[i] === 'run' && roles[i - 1] === 'run'),
+      'two consecutive run days: ' + roles.join(','),
+    );
+    if (roles[i] === 'strength') {
+      assert.ok(roles[i - 1] === 'run', 'strength should follow a run: ' + roles.join(','));
+    }
+  }
+  assert.strictEqual(roles[0], 'run');
+});
+
 test('validator rejects quality under easy_only and over-cap volume', () => {
   const env = G.computeEnvelope(
     { ...fakeCtx, recentPain: { site: 'achilles', soreness: 4 } },
