@@ -82,7 +82,8 @@ function clearData() {
     assert.strictEqual(afterUpgrade.inserted, 0, 'same track length is not stored twice');
 
     const rows = store.readAll('workouts', DEVICE);
-    assert.strictEqual(rows.length, 2, 'only summary + upgrade are on disk');
+    assert.strictEqual(rows.length, 1, 'compaction keeps only the richest copy');
+    assert.strictEqual(rows[0].track.length, 120);
   });
 
   await test('a reused workout number with a new start time is a new workout', async () => {

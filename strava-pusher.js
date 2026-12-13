@@ -473,6 +473,29 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
     }
   }
 
+  // No GPS track (indoor/treadmill): build records from the stored summary and
+  // the band's minute HR so Strava gets a real activity instead of an empty FIT.
+  if (!records.length) {
+    const startS = Math.floor(Date.parse(entry.start_utc) / 1000);
+    const durS = Math.max(60, Number(entry.summary.moving_s || entry.summary.elapsed_s) || 60);
+    const distM0 = Number(entry.summary.distance_m) || 0;
+    const stepS = Math.max(1, Math.round(durS / 600));
+    const offsets = [];
+    for (let t = 0; t <= durS; t += stepS) offsets.push(t);
+    if (offsets[offsets.length - 1] !== durS) offsets.push(durS);
+    const joined = endurance.minuteHrSeries(offsets.map((t) => startS + t), device);
+    records = offsets.map((t, i) => ({
+      unixS: startS + t,
+      lat: null,
+      lon: null,
+      altM: null,
+      distM: distM0 ? (distM0 * t) / durS : null,
+      speedMps: distM0 ? distM0 / durS : null,
+      hr: (joined && joined[i] != null ? joined[i] : entry.summary.avg_hr_bpm) ?? null,
+      cadenceSpm: entry.summary.avg_cadence_spm ?? null,
+    }));
+  }
+
   const startUnixS = Math.floor(Date.parse(entry.start_utc) / 1000);
   const lastDistM = records.length ? records[records.length - 1].distM : 0;
   const hrVals = records.map((r) => r.hr).filter((v) => Number(v) > 0);

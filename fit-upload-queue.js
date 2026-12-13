@@ -256,7 +256,8 @@ function enqueue(items, device = 'default', { maxAgeDays = 7 } = {}) {
     }
     const startS = Number(it.startTime || 0);
     if (!startS) continue;
-    if (it.trackLen != null && Number(it.trackLen) <= 0) continue;
+    // Trackless runs are still real activities (treadmill/indoor): keep them,
+    // the FIT builder synthesises records from HR + summary when there is no GPS.
     if (maxAgeDays > 0 && nowS - startS > maxAgeDays * 86400) continue;
     const cid = `band_${startS}`;
     if (state.queue.some((q) => q.cid === cid)) continue;

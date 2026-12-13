@@ -33,9 +33,9 @@ const newQueue = () => {
 
   process.env.STRAVA_FIT_UPLOAD = '1';
 
-  // 2. Trackless rows and stale rows never queue.
+  // 2. Trackless (indoor) runs still queue; stale rows do not.
   q.reset();
-  assert.strictEqual(q.enqueue([{ startTime: 1796724602, trackLen: 0 }]).queued, 0);
+  assert.strictEqual(q.enqueue([{ startTime: 1796724602, trackLen: 0 }]).queued, 1);
   const oldStart = Math.floor(Date.now() / 1000) - 30 * 86400;
   assert.strictEqual(
     q.enqueue([{ startTime: oldStart, trackLen: 10 }], 'DEV1', { maxAgeDays: 7 }).queued,

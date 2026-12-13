@@ -133,9 +133,18 @@ async function main() {
     // outcomes).
     const bodyText = async () =>
       ((await page.locator('body').innerText().catch(() => '')) || '').replace(/\s+/g, ' ');
-    const saveBtn = page
-      .locator('button.save-and-view, button:has-text("Save & View"), button:has-text("Save")')
-      .first();
+    // Two Save & View buttons exist; the first is display:none. Pick the one
+    // that is actually rendered, and ignore a stale CSS 'disabled' class while
+    // the DOM button itself is enabled.
+    let saveBtn = null;
+    const saveBtns = page.locator('button.save-and-view, button:has-text("Save & View")');
+    for (let i = 0; i < (await saveBtns.count()); i++) {
+      const cand = saveBtns.nth(i);
+      if (await cand.isVisible().catch(() => false)) {
+        saveBtn = cand;
+        break;
+      }
+    }
 
     let state = 'polling';
     for (let i = 0; i < 45; i++) {
@@ -150,7 +159,7 @@ async function main() {
         state = 'duplicate';
         break;
       }
-      if (await saveBtn.count()) {
+      if (saveBtn && (await saveBtn.count())) {
         const disabled = await saveBtn.isDisabled().catch(() => true);
         const visible = await saveBtn.isVisible().catch(() => false);
         if (visible && !disabled) {

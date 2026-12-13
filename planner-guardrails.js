@@ -646,7 +646,8 @@ function computeEnvelope(ctx, prefs = {}) {
   );
   // Race week: the race is one run; only short shakeouts fit the reduced cap.
   if (nonRaceCap != null) {
-    runsCap = Math.min(runsCap, 1 + Math.max(1, Math.floor(nonRaceCap / 2)));
+    // Race day counts as one run; the rest are easy shakeouts.
+    runsCap = Math.max(2, Math.min(3, runsCap));
   }
   // A race inside the week owns its day and the day before: no strength block
   // there, and race day itself is the hard run.

@@ -57,8 +57,8 @@ SLEEP (sleep_quality, target_bedtime, target_wake_time): every PM session
    quality is watch/debt or bedtime consistency SD > 45 min, give concrete
    routine fixes (consistent 90-min-cycle bedtime, earlier PM finish, no
    caffeine after the cutoff, cool/dark/screen-free wind-down).
-SESSION FIELDS: every day object must include day_intensity (hard|easy|rest) that matches its sessions (hard = quality run or heavy strength). Every PM (evening) session must include finish_by exactly equal to the pm_finish_by value. Sessions may include caffeine_allowed (true only where the policy allows) and fueling_cue only for runs >= 60 min or race day.
-HARD CONSTRAINTS: in a race week the race counts as one of runs_per_week; set caffeine_allowed to false unless the policy blocked_reason is null and the session is an AM hard/long run; the SUM of distance_km over every run must be <= max_weekly_km (keep each run at or below km_per_run_max); never put a run or calisthenics on a locked rest day; hit runs_per_week and calisthenics_per_week exactly; heavy strength only on a quality-run day, never on an easy run day; total km and every single run stay under the caps. RULES: never invent paces, kilometres, citations or medical advice. Use only
+SESSION FIELDS: every day object must include day_intensity (hard|easy|rest) that matches its sessions (hard = quality run or heavy strength). day_intensity=rest only when that day has no sessions at all; a day with mobility or stretching is easy, not rest. Every PM (evening) session must include finish_by exactly equal to the pm_finish_by value. Sessions may include caffeine_allowed (true only where the policy allows) and fueling_cue only for runs >= 60 min or race day.
+HARD CONSTRAINTS: in a race week schedule target_runs_in_week runs in total (race day counts as 1 of them, distance = event.distance_km) and 1-2 easy shakeout runs whose combined distance is <= non_race_max_km; set caffeine_allowed to false unless the policy blocked_reason is null and the session is an AM hard/long run; the SUM of distance_km over every run must be <= max_weekly_km (keep each run at or below km_per_run_max); never put a run or calisthenics on a locked rest day; hit runs_per_week and calisthenics_per_week exactly; heavy strength only on a quality-run day, never on an easy run day; total km and every single run stay under the caps. RULES: never invent paces, kilometres, citations or medical advice. Use only
 the guardrail envelope values supplied. Output strict json only, exactly this shape:
 {"week_start":"2026-12-21","coach_summary":"...","guardrails_applied":["..."],"days":[{"date":"2026-12-21","sessions":[{"type":"run","title":"Easy aerobic run","intensity":"easy","duration_min":30,"distance_km":4,"pace_band":"7'14\"-8'36\"/km","details":"4 km easy","rationale":"Seiler 80/20","evidence_ref":"Seiler 2010"}]}]}
 All 7 days must be present, each with a sessions array.`;
@@ -772,7 +772,7 @@ function buildMessages(ctx, env, prefs, violations) {
             {
               type: 'run|calisthenics|mobility|stretch|rest',
               title: 'string',
-              intensity: 'easy|long_easy|threshold|interval|strength|recovery|rest',
+              intensity: 'easy|long_easy|threshold|interval|strength|recovery|rest|race',
               duration_min: 0,
               distance_km: 0,
               pace_band: 'string',
@@ -831,6 +831,12 @@ function buildMessages(ctx, env, prefs, violations) {
       lower_body_strength: env.lower_body_strength,
       pm_finish_by: env.pm_finish_by,
       race_day: env.race ? { date: env.race.date, distance_km: env.race.distance_km } : null,
+      target_runs_in_week: env.runs_per_week,
+      race_week_rule: env.race
+        ? 'Exactly ' + env.runs_per_week + ' run sessions this week: the race on ' +
+          env.race.date + ' (distance ' + env.race.distance_km + ' km) plus easy shakeouts on other days. No other runs.'
+        : null,
+      non_race_max_km: env.non_race_km_cap,
       non_race_km_cap: env.non_race_km_cap,
       valley_week: Boolean(env.wave && env.wave.is_valley_week),
     },

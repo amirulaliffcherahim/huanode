@@ -560,6 +560,9 @@ function handleWorkouts(body) {
   }
 
   const inserted = append('workouts', device, accepted);
+  // Upgrades used to append a second copy; compaction keeps the richest row, so
+  // the archive never grows 240x again while later telemetry still wins.
+  if (inserted > 0) compactWorkouts(device);
   return {
     inserted,
     skipped: rows.length - accepted.length,

@@ -44,6 +44,33 @@ test('compaction keeps the richest copy of each workout', () => {
   assert.ok(res.workouts.every((w) => w.track === undefined));
 });
 
+test('posting the same workout twice keeps one row', () => {
+  const dev = 'INGEST-TEST';
+  const workout = {
+    number: 7,
+    startTime: 1797156375,
+    endTime: 1797157906,
+    type: 1,
+    duration: 1531,
+    distance: 3380,
+    avgHeartRate: 150,
+    track: [{ hr: 140 }, { hr: 150 }],
+  };
+  const file = require('path').join(store.DATA_DIR, 'workouts-INGEST-TEST.jsonl');
+  store.handleWorkouts({ device: dev, workouts: [workout] });
+  store.handleWorkouts({ device: dev, workouts: [workout] });
+  const lines = fs.readFileSync(file, 'utf8').split(String.fromCharCode(10)).filter(Boolean);
+  assert.strictEqual(lines.length, 1, 'identical re-upload must not append');
+  // A richer copy replaces the stored row instead of adding a second one.
+  store.handleWorkouts({
+    device: dev,
+    workouts: [{ ...workout, track: [{ hr: 140 }, { hr: 150 }, { hr: 160 }] }],
+  });
+  const after = fs.readFileSync(file, 'utf8').split(String.fromCharCode(10)).filter(Boolean);
+  assert.strictEqual(after.length, 1, 'upgrade must replace, not append');
+  assert.strictEqual(store.readAll('workouts', dev)[0].track.length, 3);
+});
+
 after(() => {
   try {
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
