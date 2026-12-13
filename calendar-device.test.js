@@ -175,7 +175,13 @@ test('fit download works without a device param (app path)', async () => {
       typeName: 'Outdoor run',
       duration: 1800,
       distance: 5000,
-      track: [{ ts: 1797200000, lat: 3.1, lon: 101.6, hr: 140 }, { ts: 1797200005, lat: 3.1001, lon: 101.6001, hr: 141 }],
+      track: Array.from({ length: 60 }, (_, i) => ({
+        ts: 1797200000 + i,
+        lat: 3.1 + i * 0.00001,
+        lon: 101.6 + i * 0.00001,
+        hr: 130 + (i % 40),
+        cadence: 150 + (i % 30),
+      })),
     },
   ]);
   endurance.invalidateRamCache();

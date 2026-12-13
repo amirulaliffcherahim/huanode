@@ -356,6 +356,26 @@ function racePhase(daysToRace) {
 }
 
 /** True only for a real calendar date in YYYY-MM-DD form. */
+/** Pull the requested long-run / quality day out of the free-text rule. */
+function parseCustomRule(rule) {
+  const text = String(rule || '').toLowerCase();
+  const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+  const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const findDay = (re) => {
+    const m = text.match(re);
+    if (!m) return null;
+    const idx = days.indexOf(m[1]);
+    return idx >= 0 ? labels[idx] : null;
+  };
+  const longRunDay = findDay(
+    /(mon|tue|wed|thu|fri|sat|sun)[a-z]*\s+(?:is\s+)?(?:my\s+)?long\s+run/,
+  );
+  const qualityDay = findDay(
+    /(mon|tue|wed|thu|fri|sat|sun)[a-z]*[^.]*?(?:threshold|vo2|tempo|interval|quality)/,
+  );
+  return { longRunDay, qualityDay };
+}
+
 function isValidIsoDate(value) {
   const v = String(value || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
@@ -757,6 +777,7 @@ module.exports = {
   blockPhase,
   isoDate,
   isValidIsoDate,
+  parseCustomRule,
   sleepQualityStats,
   waveState,
   ergogenicPolicy,

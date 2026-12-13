@@ -10,6 +10,7 @@
     "mcp": "node mcp-stdio.js"
   },
   "dependencies": {
+    "@garmin/fitsdk": "^21.223.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^3.25.76"
   }

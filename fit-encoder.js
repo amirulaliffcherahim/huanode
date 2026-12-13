@@ -143,6 +143,19 @@ function encodeWorkoutFit(workout) {
   const endS = startS + elapsedS;
   const distM = Math.max(0, Number(workout.distanceM || 0));
   const { sport, subSport } = sportEnum(workout.sportFamily);
+  const recsForSpeed = Array.isArray(workout.records) ? workout.records : [];
+  const recSpeeds = recsForSpeed
+    .map((r) => Number(r.speedMps))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const avgSpeed =
+    distM > 0 && movingS > 0
+      ? distM / movingS
+      : recSpeeds.length
+        ? recSpeeds.reduce((a, b) => a + b, 0) / recSpeeds.length
+        : null;
+  const maxSpeed = recSpeeds.length ? Math.max(...recSpeeds) : avgSpeed;
+  const spd16 = (v) => (v == null ? null : Math.min(65535, Math.round(v * 1000)));
+  const spd32 = (v) => (v == null ? null : Math.round(v * 1000));
   const tempInt = workout.tempC != null && Number.isFinite(workout.tempC) ? Math.round(workout.tempC) : null;
 
   const w = new FitWriter();
@@ -209,6 +222,10 @@ function encodeWorkoutFit(workout) {
     [9, 4, T_UINT32],   // total_distance (cm)
     [15, 1, T_UINT8],   // avg_heart_rate
     [16, 1, T_UINT8],   // max_heart_rate
+    [13, 2, T_UINT16],  // avg_speed (m/s * 1000)
+    [14, 2, T_UINT16],  // max_speed (m/s * 1000)
+    [110, 4, T_UINT32], // enhanced_avg_speed
+    [111, 4, T_UINT32], // enhanced_max_speed
     [25, 1, T_ENUM],    // sport
     [39, 1, T_ENUM],    // sub_sport
   ]);
@@ -220,6 +237,10 @@ function encodeWorkoutFit(workout) {
     Math.round(distM * 100),
     workout.avgHr != null ? Math.round(workout.avgHr) : null,
     workout.maxHr != null ? Math.round(workout.maxHr) : null,
+    spd16(avgSpeed),
+    spd16(maxSpeed),
+    spd32(avgSpeed),
+    spd32(maxSpeed),
     sport,
     subSport,
   ]);
@@ -236,6 +257,10 @@ function encodeWorkoutFit(workout) {
     [22, 2, T_UINT16],  // total_ascent (m)
     [16, 1, T_UINT8],   // avg_heart_rate
     [17, 1, T_UINT8],   // max_heart_rate
+    [14, 2, T_UINT16],  // avg_speed (m/s * 1000)
+    [15, 2, T_UINT16],  // max_speed (m/s * 1000)
+    [124, 4, T_UINT32], // enhanced_avg_speed
+    [125, 4, T_UINT32], // enhanced_max_speed
     [25, 2, T_UINT16],  // first_lap_index
     [26, 2, T_UINT16],  // num_laps
   ]);
@@ -250,6 +275,10 @@ function encodeWorkoutFit(workout) {
     workout.elevGainM != null ? Math.round(workout.elevGainM) : null,
     workout.avgHr != null ? Math.round(workout.avgHr) : null,
     workout.maxHr != null ? Math.round(workout.maxHr) : null,
+    spd16(avgSpeed),
+    spd16(maxSpeed),
+    spd32(avgSpeed),
+    spd32(maxSpeed),
     0,
     1,
   ]);

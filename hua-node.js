@@ -600,6 +600,32 @@ const server = http.createServer((req, res) => {
     }
     if (u.pathname.startsWith('/api/workouts/fit/') && req.method === 'GET') {
       const cid = decodeURIComponent(u.pathname.slice('/api/workouts/fit/'.length));
+      if (u.searchParams.get('meta') === '1') {
+        return stravaPusher
+          .buildWorkoutFitPayload(cid, device)
+          .then(({ fitArgs, entry }) => {
+            const recs = fitArgs.records || [];
+            const hrs = recs.map((r) => Number(r.hr)).filter((v) => v > 0);
+            const cad = recs.map((r) => Number(r.cadenceSpm)).filter((v) => v > 0);
+            const gps = recs.filter((r) => r.lat != null && r.lon != null).length;
+            return store.json(res, 200, {
+              canonical_id: cid,
+              date: entry.local_date || null,
+              bytes: null,
+              gps_pts: gps,
+              hr_pts: hrs.length,
+              avg_hr: hrs.length
+                ? Math.round((hrs.reduce((a, b) => a + b, 0) / hrs.length) * 10) / 10
+                : null,
+              avg_cadence_spm: cad.length
+                ? Math.round((cad.reduce((a, b) => a + b, 0) / cad.length) * 10) / 10
+                : null,
+              duration_s: fitArgs.movingS,
+              distance_km: Math.round((Number(fitArgs.distanceM) || 0) / 100) / 10,
+            });
+          })
+          .catch((e) => store.json(res, 404, { error: e.message }));
+      }
       return stravaPusher.buildWorkoutFit(cid, device)
         .then((buf) => {
           const safe = cid.replace(/[^A-Za-z0-9._-]/g, '_');
@@ -607,6 +633,7 @@ const server = http.createServer((req, res) => {
             'content-type': 'application/octet-stream',
             'content-length': buf.length,
             'content-disposition': `attachment; filename="huaband-${safe}.fit"`,
+            'x-fit-bytes': String(buf.length),
           });
           res.end(buf);
         })

@@ -301,6 +301,7 @@ function validatePlan(plan, env, prefs, weekStart) {
     if (f.sessions.length > 1) {
       const bySlot = new Map();
       for (const s of f.sessions) {
+        if (['mobility', 'stretch'].includes(s.type)) continue;
         const slot = s.slot || 'any';
         if (bySlot.has(slot)) {
           errors.push(`${d.date}: two sessions in the ${slot} slot`);
@@ -374,9 +375,61 @@ function validatePlan(plan, env, prefs, weekStart) {
   if (runs !== env.runs_per_week) {
     errors.push(`expected ${env.runs_per_week} run days, got ${runs}`);
   }
-  if (calisthenics < env.calisthenics_per_week) {
-    errors.push(`expected ${env.calisthenics_per_week} calisthenics days, got ${calisthenics}`);
+  if (calisthenics !== env.calisthenics_per_week) {
+    errors.push(`expected exactly ${env.calisthenics_per_week} calisthenics days, got ${calisthenics}`);
   }
+  const runDistances = facts.flatMap((f) => f.runs.map((r) => Number(r.distance_km) || 0));
+  if (
+    runDistances.length >= 3 &&
+    env.block_phase !== 'race_week' &&
+    env.block_phase !== 'recovery'
+  ) {
+    const sorted = [...runDistances].sort((a, b) => a - b);
+    const longest = sorted[sorted.length - 1];
+    const others = sorted.slice(0, -1);
+    const median = others[Math.floor(others.length / 2)] || 0;
+    if (median > 0 && longest < median * 1.25) {
+      errors.push(
+        `long run ${longest} km must be >= 1.25x the median easy run ${median} km`,
+      );
+    }
+  }
+  const custom = G.parseCustomRule(prefs.custom_rule);
+  if (custom.longRunDay) {
+    const targetIdx = days.findIndex((d) => {
+      const dow = new Date(d.date + 'T00:00:00Z').getUTCDay();
+      return DAY_ORDER[dow === 0 ? 6 : dow - 1] === custom.longRunDay;
+    });
+    if (targetIdx >= 0) {
+      const longestOnDay = Math.max(
+        0,
+        ...facts[targetIdx].runs.map((r) => Number(r.distance_km) || 0),
+      );
+      const globalLongest = runDistances.length ? Math.max(...runDistances) : 0;
+      if (longestOnDay < globalLongest - 0.05) {
+        errors.push(`custom rule: longest run must be on ${custom.longRunDay}`);
+      }
+    }
+  }
+  if (custom.qualityDay && env.intensity_gate !== 'easy_only') {
+    const targetIdx = days.findIndex((d) => {
+      const dow = new Date(d.date + 'T00:00:00Z').getUTCDay();
+      return DAY_ORDER[dow === 0 ? 6 : dow - 1] === custom.qualityDay;
+    });
+    if (targetIdx >= 0 && facts[targetIdx].quality.length === 0) {
+      errors.push(`custom rule: quality session must be on ${custom.qualityDay}`);
+    }
+  }
+  if (prefs.mobility_mode === 'daily') {
+    days.forEach((d, i) => {
+      if (facts[i].intensity === 'rest') return;
+      const hasMobility = d.sessions.some((x) =>
+        ['mobility', 'stretch'].includes(x.type),
+      );
+      if (!hasMobility) errors.push(`${d.date}: daily mobility missing`);
+    });
+  }
+
   // Sunday -> Monday wrap is part of the week: a hard Sunday makes next Monday
   // hard too, so treat the seven days as a ring.
   // A malformed plan can carry fewer than 7 days; validate what exists instead
@@ -474,6 +527,22 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
     }
   }
   let longI = lastActive ? lastActive.i : 6;
+  const customRule = G.parseCustomRule(prefs.custom_rule);
+  if (customRule.longRunDay) {
+    const idx = DAY_ORDER.indexOf(customRule.longRunDay);
+    if (idx >= 0 && active.some((x) => x.i === idx) && idx !== raceI) {
+      longI = idx;
+      runIdx.add(idx);
+      while (runIdx.size > Math.max(1, runsWant)) {
+        const drop = [...runIdx]
+          .filter((i) => i !== idx && i !== raceI)
+          .sort((a, b) => a - b)[0];
+        if (drop == null) break;
+        runIdx.delete(drop);
+      }
+    }
+  }
+
   if (longI === raceI) {
     const before = [...runIdx].filter((i) => i !== raceI).sort((a, b) => a - b).pop();
     longI = before != null ? before : -1;
@@ -517,11 +586,24 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
     calIdx.add(i);
   }
 
-  // Floor, never round up: 4 runs at 6.75 must not report 27.2 vs a 27 cap.
-  const perRun = Math.max(
+  // Long-run prominence is a hard rule: solve for the shortest long run that is
+  // >= 1.25x every easy run inside the same weekly cap.
+  const runCount = Math.max(1, runIdx.size);
+  const cap = Number(env.max_weekly_km) || 0;
+  const longTarget =
+    cap > 0 && runCount > 1 ? (1.25 * cap) / (runCount + 0.25) : cap;
+  const longKm = Math.max(
     2,
-    Math.floor((env.max_weekly_km / Math.max(1, runIdx.size)) * 10) / 10,
+    Math.min(
+      Number(env.max_single_run_km) || longTarget,
+      Math.ceil(longTarget * 10) / 10,
+    ),
   );
+  const perRun = Math.max(
+    1.5,
+    Math.floor(((cap - longKm) / Math.max(1, runCount - 1)) * 10) / 10,
+  );
+
 
   const days = DAY_ORDER.map((label, i) => {
     const date = dayDate(weekStart, i);
@@ -580,7 +662,7 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
         Math.floor((env.max_weekly_km - perRun * (runIdx.size - 1)) * 10) / 10,
       );
       const km = isLong
-        ? Math.min(env.max_single_run_km, remaining)
+        ? Math.min(env.max_single_run_km, Math.max(remaining, longKm))
         : Math.min(env.max_single_run_km, perRun);
       sessions.push({
         type: 'run',
@@ -648,7 +730,8 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
       const mobilityText =
         'Ankle rocks 2x10/side · calf isometrics 3x30s · hip openers 2x8/side (Milewski 2014)';
       const taken = sessions.map((s) => s.slot).filter(Boolean);
-      const openSlot = ['morning', 'evening'].find((sl) => !taken.includes(sl)) ?? null;
+      const openSlot =
+        ['morning', 'evening'].find((sl) => !taken.includes(sl)) ?? 'evening';
       if (openSlot) {
         sessions.push({
           type: 'mobility',
@@ -778,6 +861,67 @@ async function callLLM(messages, key, model) {
   return { data, meta };
 }
 
+/** Structured proof of what the plan did, and why any rule was relaxed. */
+function ruleReport(plan, env, prefs) {
+  const days = plan.days || [];
+  const runs = days.flatMap((d) => d.sessions.filter((x) => x.type === 'run'));
+  const cal = days.flatMap((d) => d.sessions.filter((x) => x.type === 'calisthenics'));
+  const rest = days.filter((d) => d.day_intensity === 'rest').length;
+  const mobilityDays = days.filter((d) =>
+    d.sessions.some((x) => ['mobility', 'stretch'].includes(x.type)),
+  ).length;
+  const trainingDays = days.filter((d) => d.day_intensity !== 'rest').length;
+  const pm = days.flatMap((d) => d.sessions.filter((x) => x.slot === 'evening'));
+  const distances = runs.map((r) => Number(r.distance_km) || 0).sort((a, b) => a - b);
+  const longest = distances.length ? distances[distances.length - 1] : 0;
+  const median = distances.length > 1
+    ? distances[Math.floor((distances.length - 1) / 2)]
+    : 0;
+  const checks = [
+    `runs: ${runs.length}/${env.runs_per_week}`,
+    `strength: ${cal.length}/${env.calisthenics_per_week}`,
+    `mobility: ${mobilityDays}/${prefs.mobility_mode === 'daily' ? trainingDays : runs.length}`,
+    `rest: ${rest}/${env.min_rest_days}`,
+    `am_pm: ${pm.length ? 'ok' : 'n/a'}`,
+    `long_run: ${longest} vs ${median} km`,
+  ];
+  const overrides = [];
+  if (env.intensity_gate === 'easy_only') {
+    const pain = env.pain_guard;
+    overrides.push(
+      pain
+        ? `Quality paused: ${pain.site} soreness ${pain.soreness}/5 in the last 14 days`
+        : 'Quality paused: sleep debt gate is active',
+    );
+  }
+  if (env.calisthenics_per_week < Number(prefs.calisthenics_per_week || 0)) {
+    overrides.push(
+      `Strength capped ${env.calisthenics_per_week}/${prefs.calisthenics_per_week}: only ${env.active_days} active days with ${env.runs_per_week} runs`,
+    );
+  }
+  if (Number(prefs.runs_per_week) > env.runs_per_week) {
+    overrides.push(
+      `Runs capped ${env.runs_per_week}/${prefs.runs_per_week}: rest floor and active-day budget`,
+    );
+  }
+  const qualitySelected = (prefs.quality_days || []).length;
+  if (prefs.hard_days_hard !== false && qualitySelected > env.quality_days.length) {
+    overrides.push(
+      `${qualitySelected} quality days clamped to ${env.quality_days.length}: hard-days-hard allows no adjacent hard days`,
+    );
+  }
+  if (env.wave && env.wave.is_valley_week) {
+    overrides.push(`Valley week (${env.wave.wave_pattern} wk ${env.wave.wave_week}): volume and intensity reduced`);
+  }
+  if (env.block_phase === 'race_week') {
+    overrides.push('Race week: strength dropped, training km capped around the race');
+  }
+  if (env.block_phase === 'recovery') {
+    overrides.push('Recovery week after a >=10 km race: easy_only');
+  }
+  return { rule_checks: checks, active_overrides: overrides };
+}
+
 function buildMessages(ctx, env, prefs, violations) {
   const user = {
     task: 'Write next week training plan as strict JSON.',
@@ -863,8 +1007,28 @@ function buildMessages(ctx, env, prefs, violations) {
     must_use_dates: DAY_ORDER.map((d, i) => dayDate(ctx.weekStart, i)),
     retry_violations: violations || null,
   };
+  const hardRules = [
+    `RUNS: exactly ${env.runs_per_week} run days (no more, no fewer).`,
+    `STRENGTH: exactly ${env.calisthenics_per_week} calisthenics days.`,
+    `MOBILITY: ${prefs.mobility_mode === 'daily' ? 'a mobility session on EVERY non-rest day' : 'a mobility session on every run day'}.`,
+    'STRENGTH PLACEMENT: never on an easy or long run day; only on a standalone day or a quality-run day.',
+    `REST: at least ${env.min_rest_days} full rest day(s); locked: ${(prefs.rest_days || []).join(', ') || 'none'}.`,
+    `SLOTS: ${env.am_pm_split ? 'AM/PM split on (' + env.am_pm_order + ')' : 'single session per day'}.`,
+    `HARD DAYS: ${env.hard_days_hard ? 'stack strength on hard run days; no adjacent quality runs' : 'keep hard days apart'}.`,
+    (() => {
+      const rc = Math.max(1, Number(env.runs_per_week) || 1);
+      const cap = Number(env.max_weekly_km) || 0;
+      if (cap <= 0 || rc < 3) return "LONG RUN: the longest run must be >= 1.25x the median easy run.";
+      const lt = Math.min(Number(env.max_single_run_km) || 99, Math.ceil((1.25 * cap) / (rc + 0.25) * 10) / 10);
+      const easy = Math.floor(((cap - lt) / Math.max(1, rc - 1)) * 10) / 10;
+      return "LONG RUN: make the longest run " + lt + " km and the other runs about " + easy + " km (long >= 1.25x easy).";
+    })(),
+    env.race ? `RACE WEEK: race on ${env.race.date}, ${env.race.distance_km} km; training km <= ${env.non_race_km_cap}.` : null,
+    prefs.custom_rule ? `ATHLETE RULE: ${prefs.custom_rule}` : null,
+  ].filter(Boolean).join(' ');
   return [
-    { role: 'system', content: KB },
+    { role: 'system', content: hardRules + ' ' + KB },
+
     { role: 'user', content: JSON.stringify(user) },
   ];
 }
@@ -963,7 +1127,11 @@ async function generate(device, opts = {}) {
     if (reasons.length) plan.clamp_reasons = reasons;
   }
 
+  const report = ruleReport(plan, env, prefs);
+  plan.rule_checks = report.rule_checks;
+  plan.active_overrides = report.active_overrides;
   plan.block_phase = ctx.block_phase || 'base';
+
   plan.wave = ctx.wave || null;
   plan.running_iq = ctx.running_iq || null;
   plan.ergogenic_policy = env.ergogenic_policy || null;
@@ -978,7 +1146,10 @@ async function generate(device, opts = {}) {
     created_at: Math.floor(Date.now() / 1000),
     plan,
     envelope: env,
+    rule_checks: report.rule_checks,
+    active_overrides: report.active_overrides,
     periodization: {
+
       block_phase: ctx.block_phase || 'base',
       target_event: ctx.target_event || null,
       aimed_race_pace: ctx.aimed_race_pace || null,

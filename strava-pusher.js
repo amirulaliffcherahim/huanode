@@ -394,7 +394,10 @@ async function getStatus() {
 }
 
 async function buildWorkoutFitPayload(canonicalId, device = 'default') {
-  const index = await endurance.buildWorkoutIndex(device);
+  // `default` must resolve to the band bucket before any store read: the old
+  // code resolved the index but read workouts/samples under the raw id.
+  const dev = healthStore.resolveDevice('workouts', device);
+  const index = await endurance.buildWorkoutIndex(dev);
   let entry = index.workouts[canonicalId];
   if (!entry) {
     // Accept the same aliases analyzeRun does, so the app can ask for
@@ -413,8 +416,8 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
   let records = [];
   if (entry.sources?.band?.number != null) {
     const match = healthStore.readWorkoutByNumber
-      ? healthStore.readWorkoutByNumber(device, entry.sources.band.number)
-      : healthStore.readAll('workouts', device).find((b) => b.number === entry.sources.band.number || `band_${b.startTime}` === entry.sources.band.id);
+      ? healthStore.readWorkoutByNumber(dev, entry.sources.band.number)
+      : healthStore.readAll('workouts', dev).find((b) => b.number === entry.sources.band.number || `band_${b.startTime}` === entry.sources.band.id);
     if (match && Array.isArray(match.track)) {
       const S = require('./science');
       const track = match.track;
@@ -423,7 +426,7 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
       // every record makes Strava read a flat HR line as measured data, so join
       // the band's own minute samples exactly the way analyzeRun does.
       const hasTrackHr = track.some((pt) => Number(pt.heartRate ?? pt.hr) > 0);
-      const joinedHr = hasTrackHr ? null : endurance.minuteHrSeries(times, device);
+      const joinedHr = hasTrackHr ? null : endurance.minuteHrSeries(times, dev);
       let cumDist = 0;
       let prevCum = 0;
       for (let i = 0; i < track.length; i++) {
@@ -483,7 +486,7 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
     const offsets = [];
     for (let t = 0; t <= durS; t += stepS) offsets.push(t);
     if (offsets[offsets.length - 1] !== durS) offsets.push(durS);
-    const joined = endurance.minuteHrSeries(offsets.map((t) => startS + t), device);
+    const joined = endurance.minuteHrSeries(offsets.map((t) => startS + t), dev);
     records = offsets.map((t, i) => ({
       unixS: startS + t,
       lat: null,
