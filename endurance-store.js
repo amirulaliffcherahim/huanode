@@ -296,6 +296,9 @@ function overlapRatio(aStart, aEnd, bStart, bEnd) {
 }
 
 async function buildWorkoutIndex(device = 'default') {
+  // Legacy clients asked for `default`/`unknown` before the MAC was known; the
+  // band bucket is the only source of band workouts, so resolve it here.
+  device = healthStore.resolveDevice('workouts', device);
   const hit = _ramIndex.get(device);
   if (hit && Date.now() - hit.at < RAM_TTL_MS) return hit.data;
   const idxPath = path.join(DERIVED_DIR, 'workout_index.json');

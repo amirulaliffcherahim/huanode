@@ -193,6 +193,25 @@ function readJsonlForDevices(kind) {
   return out;
 }
 
+/**
+ * Single-bucket fallback for legacy device ids. Before the band MAC was known
+ * the app read/wrote `default`/`unknown`, so a request could land on an empty
+ * bucket while the only real bucket held everything. Resolve a missing bucket
+ * to the sole existing one; never guess when the kind has several.
+ */
+function resolveDevice(kind, device) {
+  const want = String(device || 'default');
+  if (fs.existsSync(fileFor(kind, want))) return want;
+  const prefix = `${kind}-`;
+  let found = null;
+  for (const f of fs.readdirSync(DATA_DIR)) {
+    if (!f.startsWith(prefix) || !f.endsWith('.jsonl')) continue;
+    if (found) return want; // ambiguous: no fallback
+    found = f.slice(prefix.length, -'.jsonl'.length);
+  }
+  return found || want;
+}
+
 /** One-time migration: rewrite any plaintext line as sealed. Idempotent. */
 function resealAll() {
   if (!DATA_KEY) return { files: 0, lines: 0, skipped: 'no key' };
@@ -663,6 +682,7 @@ module.exports = {
   readAll,
   readAllProjected,
   readJsonlForDevices,
+  resolveDevice,
   readWorkoutByNumber,
   append,
   dedupeBy,
