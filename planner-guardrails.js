@@ -763,7 +763,11 @@ function computeEnvelope(ctx, prefs = {}) {
         : Math.min(
             Math.max(Number(prefs.calisthenics_per_week) || 3, 0),
             5,
-            Math.max(0, activeDays - runsCap + calHostDays.length),
+            // AM/PM split lets strength pair on a run day in the other slot,
+            // so the old standalone-only cap no longer applies.
+            prefs.am_pm_split !== false
+              ? activeDays
+              : Math.max(0, activeDays - runsCap + calHostDays.length),
           ),
   };
 }

@@ -611,7 +611,7 @@ const server = http.createServer((req, res) => {
             return store.json(res, 200, {
               canonical_id: cid,
               date: entry.local_date || null,
-              bytes: null,
+              bytes: require('./fit-encoder.js').encodeWorkoutFit(fitArgs).length,
               gps_pts: gps,
               hr_pts: hrs.length,
               avg_hr: hrs.length

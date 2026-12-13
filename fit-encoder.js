@@ -148,12 +148,19 @@ function encodeWorkoutFit(workout) {
     .map((r) => Number(r.speedMps))
     .filter((v) => Number.isFinite(v) && v > 0);
   const avgSpeed =
-    distM > 0 && movingS > 0
-      ? distM / movingS
+    workout.avgSpeedMps != null
+      ? Number(workout.avgSpeedMps)
+      : distM > 0 && movingS > 0
+        ? distM / movingS
+        : recSpeeds.length
+          ? recSpeeds.reduce((a, b) => a + b, 0) / recSpeeds.length
+          : null;
+  const maxSpeed =
+    workout.maxSpeedMps != null
+      ? Number(workout.maxSpeedMps)
       : recSpeeds.length
-        ? recSpeeds.reduce((a, b) => a + b, 0) / recSpeeds.length
-        : null;
-  const maxSpeed = recSpeeds.length ? Math.max(...recSpeeds) : avgSpeed;
+        ? Math.max(...recSpeeds)
+        : avgSpeed;
   const spd16 = (v) => (v == null ? null : Math.min(65535, Math.round(v * 1000)));
   const spd32 = (v) => (v == null ? null : Math.round(v * 1000));
   const tempInt = workout.tempC != null && Number.isFinite(workout.tempC) ? Math.round(workout.tempC) : null;

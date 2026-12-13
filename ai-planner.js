@@ -319,7 +319,13 @@ function validatePlan(plan, env, prefs, weekStart) {
     // Hard days hard, easy days truly easy: heavy strength never rides an
     // easy run day.
     if (f.easyRuns.length && f.strength.length) {
-      errors.push(`${d.date}: easy run day carries heavy strength`);
+      const runSlots = f.runs.map((x) => x.slot).filter(Boolean);
+      const collides = f.strength.some(
+        (x) => !x.slot || runSlots.includes(x.slot),
+      );
+      if (!env.am_pm_split || collides) {
+        errors.push(`${d.date}: easy run day carries heavy strength in the run slot`);
+      }
     }
   }
 
@@ -570,18 +576,32 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
   const blockedByRace = new Set(
     raceI >= 0 ? [raceI, raceI - 1].filter((i) => i >= 0) : [],
   );
-  const qualityRunDays = [...runIdx]
-    .filter(isQualityDay)
-    .filter((i) => i !== longI && !blockedByRace.has(i));
+  const splitDay = prefs.am_pm_split !== false;
+  const calRunHosts = [...runIdx]
+    .filter((i) => i !== longI && !blockedByRace.has(i))
+    .filter((i) => splitDay || isQualityDay(i));
   const standalone = active.filter(
     (x) => !runIdx.has(x.i) && !blockedByRace.has(x.i),
   );
   const calWant = Math.min(
     Math.max(0, Number(env.calisthenics_per_week) || 0),
-    standalone.length + qualityRunDays.length,
+    standalone.length + calRunHosts.length,
   );
-  const calIdx = new Set(standalone.slice(0, calWant).map((x) => x.i));
-  for (const i of qualityRunDays) {
+  const calIdx = new Set();
+  const addCal = (i) => {
+    if (calIdx.size >= calWant) return;
+    if ([...calIdx].some((c) => (c + 1) % 7 === i || (i + 1) % 7 === c)) return;
+    calIdx.add(i);
+  };
+  for (const x of standalone) addCal(x.i);
+  for (const i of calRunHosts) addCal(i);
+  // Exact strength count wins over the spacing preference: fill the remainder
+  // even if that makes two strength days adjacent.
+  for (const x of standalone) {
+    if (calIdx.size >= calWant) break;
+    calIdx.add(x.i);
+  }
+  for (const i of calRunHosts) {
     if (calIdx.size >= calWant) break;
     calIdx.add(i);
   }
@@ -723,7 +743,7 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
     // Mobility never buys a rest day: a full rest day stays empty, daily
     // mobility or not. Rest is the rule the week is built on.
     const wantsMobility =
-      (isRun || isCal) &&
+      (isRun || isCal || isRace) &&
       (prefs.mobility_mode === 'daily' || (prefs.mobility_mode === 'post_run' && isRun));
     if (wantsMobility) {
       // A third session would need a third slot; fold it into the first one.
@@ -877,9 +897,19 @@ function ruleReport(plan, env, prefs) {
   const median = distances.length > 1
     ? distances[Math.floor((distances.length - 1) / 2)]
     : 0;
+  const requestedRuns = Number(prefs.runs_per_week) || env.runs_per_week;
+  const requestedCal = Number(prefs.calisthenics_per_week) || 0;
+  const capReason =
+    env.block_phase === 'race_week' || env.block_phase === 'recovery' || env.block_phase === 'prep_taper'
+      ? env.block_phase
+      : 'active-day budget';
   const checks = [
-    `runs: ${runs.length}/${env.runs_per_week}`,
-    `strength: ${cal.length}/${env.calisthenics_per_week}`,
+    runs.length === requestedRuns
+      ? `runs: ${runs.length}/${requestedRuns} ✓`
+      : `runs: ${runs.length}/${requestedRuns} (capped: ${capReason})`,
+    cal.length === requestedCal
+      ? `strength: ${cal.length}/${requestedCal} ✓`
+      : `strength: ${cal.length}/${requestedCal} (capped: ${capReason})`,
     `mobility: ${mobilityDays}/${prefs.mobility_mode === 'daily' ? trainingDays : runs.length}`,
     `rest: ${rest}/${env.min_rest_days}`,
     `am_pm: ${pm.length ? 'ok' : 'n/a'}`,
@@ -1008,9 +1038,11 @@ function buildMessages(ctx, env, prefs, violations) {
     retry_violations: violations || null,
   };
   const hardRules = [
+    `COUNTS: exactly ${env.runs_per_week} runs, ${env.calisthenics_per_week} strength and at least ${env.min_rest_days} full rest day(s); double days only with the AM/PM split.`,
     `RUNS: exactly ${env.runs_per_week} run days (no more, no fewer).`,
     `STRENGTH: exactly ${env.calisthenics_per_week} calisthenics days.`,
     `MOBILITY: ${prefs.mobility_mode === 'daily' ? 'a mobility session on EVERY non-rest day' : 'a mobility session on every run day'}.`,
+    env.race ? 'RACE DAY: the race day also needs its mobility session, and exactly the target number of runs in total.' : null,
     'STRENGTH PLACEMENT: never on an easy or long run day; only on a standalone day or a quality-run day.',
     `REST: at least ${env.min_rest_days} full rest day(s); locked: ${(prefs.rest_days || []).join(', ') || 'none'}.`,
     `SLOTS: ${env.am_pm_split ? 'AM/PM split on (' + env.am_pm_order + ')' : 'single session per day'}.`,

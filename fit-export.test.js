@@ -102,6 +102,7 @@ test('GPS run FIT: default device keeps GPS, HR, cadence and session speeds', as
   assert.ok(Math.min(...cad) >= 55 && Math.max(...cad) <= 110, `half-SPM cadence ${Math.min(...cad)}-${Math.max(...cad)}`);
   assert.strictEqual(session.maxHeartRate, 183, 'session max HR matches band peak');
   assert.ok(session.enhancedAvgSpeed > 0, 'enhanced avg speed');
+  assert.ok((session.enhancedMaxSpeed || session.maxSpeed || 0) <= 6.5, 'no GPS speed spikes');
   assert.ok(laps.enhancedAvgSpeed > 0, 'lap enhanced avg speed');
 });
 
@@ -139,6 +140,17 @@ test('/api/workouts/fit works without ?device= for both runs', async () => {
     },
     stdio: 'ignore',
   });
+  const fetchMeta = (id) =>
+    new Promise((resolve, reject) => {
+      const req = http.get(`http://127.0.0.1:${port}/api/workouts/fit/${id}?meta=1`, (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c));
+        res.on('end', () => {
+          try { resolve({ status: res.statusCode, body: JSON.parse(raw) }); } catch (e) { reject(e); }
+        });
+      });
+      req.on('error', reject);
+    });
   const fetchFit = (id) =>
     new Promise((resolve, reject) => {
       const req = http.get(`http://127.0.0.1:${port}/api/workouts/fit/${id}`, (res) => {
@@ -167,6 +179,11 @@ test('/api/workouts/fit works without ?device= for both runs', async () => {
       const id = Object.values(idx.workouts).find((w) => w.sources?.band?.number === number).canonical_id;
       const res = await fetchFit(id);
       assert.strictEqual(res.status, 200);
+      if (expectGps) {
+        const meta = await fetchMeta(id);
+        assert.strictEqual(meta.status, 200);
+        assert.ok(meta.body.bytes > 0, 'meta.bytes');
+      }
       const messages = await decode(res.buf);
       const recs = messages.recordMesgs || [];
       const gps = recs.filter((r) => r.positionLat !== undefined).length;

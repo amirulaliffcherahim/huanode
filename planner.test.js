@@ -91,15 +91,17 @@ test('deterministic week spaces hard days and rests at least min_rest_days', () 
   }
   const rest = plan.days.filter((d) => d.day_intensity === 'rest').length;
   assert.ok(rest >= env.min_rest_days, `rest ${rest} < ${env.min_rest_days}`);
-  // Heavy strength is standalone or rides a hard run day, never an easy run day.
+  // With AM/PM split, strength may ride an easy run day but never in the
+  // same slot as the run.
   for (const d of plan.days) {
-    if (!d.sessions.some((s) => s.type === 'calisthenics')) continue;
+    const strength = d.sessions.filter((s) => s.type === 'calisthenics');
+    if (!strength.length) continue;
     const runs = d.sessions.filter((s) => s.type === 'run');
     if (!runs.length) continue;
-    assert.ok(
-      runs.every((s) => !easyIntensities.includes(s.intensity)),
-      'strength rode an easy run day',
-    );
+    const runSlots = runs.map((s) => s.slot).filter(Boolean);
+    for (const s of strength) {
+      assert.ok(s.slot && !runSlots.includes(s.slot), 'strength shares the run slot');
+    }
   }
 });
 

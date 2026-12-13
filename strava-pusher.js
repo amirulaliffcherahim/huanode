@@ -431,10 +431,17 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
       let prevCum = 0;
       for (let i = 0; i < track.length; i++) {
         const pt = track[i];
-        if (i > 0 && pt.lat != null && track[i - 1].lat != null) {
-          cumDist += S.haversineM(track[i - 1].lat, track[i - 1].lon, pt.lat, pt.lon);
-        }
         const dt = i > 0 ? Math.max(1, times[i] - times[i - 1]) : 0;
+        let stepM = 0;
+        if (i > 0 && pt.lat != null && track[i - 1].lat != null) {
+          stepM = S.haversineM(track[i - 1].lat, track[i - 1].lon, pt.lat, pt.lon);
+          // 1 Hz GPS jitter can claim a 19 m/s teleport; a real runner never
+          // exceeds 6.5 m/s (2:33/km), so the jump is ignored and distance
+          // stays anchored to the band's true total.
+          const maxStep = 6.5 * dt;
+          if (stepM > maxStep) stepM = 0;
+        }
+        cumDist += stepM;
         const dd = cumDist - prevCum;
         prevCum = cumDist;
         records.push({
@@ -443,13 +450,37 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
           lon: pt.lon,
           altM: pt.altitude ?? pt.alt ?? null,
           distM: cumDist,
-          // No speed field in the blob: derive it from the 1 Hz distance delta
-          // so the record carries a real enhanced_speed instead of null.
           speedMps: dd > 0 && dt > 0 ? dd / dt : null,
           hr: pt.heartRate ?? pt.hr ?? (joinedHr ? joinedHr[i] : null),
           cadenceSpm: pt.cadence ?? null,
         });
       }
+      // 5-second centred smoothing on speed, then session max from the settled
+      // middle of the run only.
+      const smoothed = records.map((r, i) => {
+        const lo = r.unixS - 2.5;
+        const hi = r.unixS + 2.5;
+        let sum = 0;
+        let n = 0;
+        for (let j = i; j >= 0 && records[j].unixS >= lo; j--) {
+          const v = Number(records[j].speedMps);
+          if (Number.isFinite(v) && v > 0) {
+            sum += v;
+            n++;
+          }
+        }
+        for (let j = i + 1; j < records.length && records[j].unixS <= hi; j++) {
+          const v = Number(records[j].speedMps);
+          if (Number.isFinite(v) && v > 0) {
+            sum += v;
+            n++;
+          }
+        }
+        return n ? sum / n : null;
+      });
+      records.forEach((r, i) => {
+        r.speedMps = smoothed[i];
+      });
     }
   } else if (entry.sources?.strava?.id) {
     const det = await require('./strava-store').getActivityDetail(entry.sources.strava.id).catch(() => null);
@@ -523,6 +554,21 @@ async function buildWorkoutFitPayload(canonicalId, device = 'default') {
       maxHr: derivedMaxHr ?? entry.summary.max_hr_bpm,
       sportFamily: entry.sport_family,
       tempC: wx?.temp_c ?? null,
+      // Max speed ignores GPS settle windows; Strava plots this value.
+      avgSpeedMps:
+        entry.summary.moving_s > 0 && entry.summary.distance_m
+          ? entry.summary.distance_m / entry.summary.moving_s
+          : null,
+      maxSpeedMps: (() => {
+        const settleS = 5;
+        const startS0 = startUnixS;
+        const endS0 = startUnixS + (entry.summary.elapsed_s || entry.summary.moving_s || 60);
+        const mids = records
+          .filter((r) => r.unixS >= startS0 + settleS && r.unixS <= endS0 - settleS)
+          .map((r) => Number(r.speedMps))
+          .filter((v) => Number.isFinite(v) && v > 0);
+        return mids.length ? Math.max(...mids) : null;
+      })(),
       records,
     },
   };
