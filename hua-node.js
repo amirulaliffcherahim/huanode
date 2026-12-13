@@ -61,6 +61,35 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 function requestDevice(raw) {
   return store.resolveDevice('workouts', raw || 'default');
 }
+
+/** Percentile report inputs: run-calibrated VDOT, race predictions, HR VO2. */
+function buildPercentileReport(device) {
+  return endurance.getPmcResponse(30, device).then((pmc) => {
+    const day = pmc.latest_day || {};
+    const vdot = day.fitness && day.fitness.vdot_current;
+    const preds = (day.fitness && day.fitness.predictions_s) || {};
+    const a = analytics.handleAnalytics(new URLSearchParams({ device, days: '30' }));
+    return percentiles.buildReport({
+      profile: endurance.getProfile(),
+      physiology: {
+        ...a.physiology,
+        vo2Max: vdot || a.physiology.vo2Max,
+        vo2MaxSource: vdot ? 'vdot' : 'uth',
+      },
+      predictions: {
+        pace5kSec: preds['5k'] || a.predictions.pace5kSec,
+        t10kSec: preds['10k'] || a.predictions.t10kSec,
+        tHalfSec: preds['hm'] || a.predictions.tHalfSec,
+      },
+    });
+  }).then((report) => {
+    // The rollup behind this report holds decoded tracks; release it before
+    // the 300 MB pm2 cap turns a percentile read into a restart.
+    endurance.invalidateRamCache();
+    return report;
+  });
+}
+
 /** Collect RTCM3 frames from a stream until we have >= minBytes. */
 function collectRtcm(stream, minBytes, timeoutMs, done) {
   const out = [];
@@ -560,31 +589,10 @@ const server = http.createServer((req, res) => {
         .catch((e) => store.json(res, 500, { error: e.message }));
     }
     if (u.pathname === '/api/analytics/percentiles' && req.method === 'GET') {
-      // Same numbers the app shows: run-calibrated VDOT and its race
-      // predictions, falling back to the HR-derived VO2max estimate.
-      // Memoised per device for 5 minutes; workout/sync writes invalidate it.
+      // Memoised per device for 5 minutes; workout/sync writes invalidate and
+      // warm it again, so the app sees a filled card instead of a spinner.
       return percentiles
-        .cachedReport(device, () =>
-          endurance.getPmcResponse(30, device).then((pmc) => {
-            const day = pmc.latest_day || {};
-            const vdot = day.fitness && day.fitness.vdot_current;
-            const preds = (day.fitness && day.fitness.predictions_s) || {};
-            const a = analytics.handleAnalytics(new URLSearchParams({ device, days: '30' }));
-            return percentiles.buildReport({
-              profile: endurance.getProfile(),
-              physiology: {
-                ...a.physiology,
-                vo2Max: vdot || a.physiology.vo2Max,
-                vo2MaxSource: vdot ? 'vdot' : 'uth',
-              },
-              predictions: {
-                pace5kSec: preds['5k'] || a.predictions.pace5kSec,
-                t10kSec: preds['10k'] || a.predictions.t10kSec,
-                tHalfSec: preds['hm'] || a.predictions.tHalfSec,
-              },
-            });
-          }),
-        )
+        .cachedReport(device, () => buildPercentileReport(device))
         .then((report) => store.json(res, 200, report))
         .catch((e) => store.json(res, 500, { error: e.message }));
     }

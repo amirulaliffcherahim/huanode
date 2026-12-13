@@ -1481,6 +1481,7 @@ module.exports = {
   analyzeRun,
   buildDailyRollup,
   getPmcResponse,
+  invalidateRamCache,
   getShoesWithMileage,
   fetchOpenMeteoHour,
   minuteHrSeries,
