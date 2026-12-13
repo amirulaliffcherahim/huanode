@@ -3,6 +3,7 @@ process.env.DATA_DIR =
 const fs = require('fs');
 const assert = require('assert');
 const test = require('node:test');
+const { after } = require('node:test');
 
 const store = require('./health-store');
 const endurance = require('./endurance-store');
@@ -52,9 +53,6 @@ test('session done persists session_id and is exported to the calendar route', (
   const rows = ai.sessionDoneRows('CAL-TEST');
   assert.strictEqual(rows.length, 1);
   assert.strictEqual(rows[0].session_id, sid);
-  try {
-    fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
-  } catch (_) {}
 });
 
 test('calendar reads agree for device=default and the MAC bucket', () => {
@@ -85,4 +83,10 @@ test('calendar reads agree for device=default and the MAC bucket', () => {
   assert.deepStrictEqual(viaDefault.done, viaMac.done);
   assert.strictEqual(viaDefault.marks.length, 1);
   assert.strictEqual(viaDefault.done.length, 1);
+});
+
+after(() => {
+  try {
+    fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
+  } catch (_) {}
 });

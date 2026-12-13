@@ -3,6 +3,7 @@ process.env.DATA_DIR =
 const fs = require('fs');
 const assert = require('assert');
 const test = require('node:test');
+const { after } = require('node:test');
 
 const store = require('./health-store');
 const { handleAnalytics, handleMetricSeries } = require('./analytics');
@@ -57,7 +58,7 @@ test('avgSteps28d stays null until 14 days of history', () => {
   assert.strictEqual(handleAnalytics(q({ device: dev, days: 30 })).baselines.avgSteps28d, 5000);
 });
 
-test('cleanup', () => {
+after(() => {
   try {
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
   } catch (_) {}
