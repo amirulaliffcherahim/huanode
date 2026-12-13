@@ -71,6 +71,31 @@ test('posting the same workout twice keeps one row', () => {
   assert.strictEqual(store.readAll('workouts', dev)[0].track.length, 3);
 });
 
+test('negative limits are clamped instead of dropping rows', () => {
+  const dev = 'LIMIT-TEST';
+  const now = Math.floor(Date.now() / 1000);
+  store.append('samples', dev, [
+    { ts: now - 30, hr: 60 },
+    { ts: now - 20, hr: 61 },
+    { ts: now - 10, hr: 62 },
+  ]);
+  const clamped = store.handleSamplesGet(
+    new URLSearchParams({ device: dev, limit: '-1' }),
+  );
+  assert.strictEqual(clamped.samples.length, 1, 'negative limit clamps to 1');
+  const three = store.handleSamplesGet(
+    new URLSearchParams({ device: dev, limit: '3' }),
+  );
+  assert.strictEqual(three.samples.length, 3);
+});
+
+test('non-array workouts fail with a clear message', () => {
+  assert.throws(
+    () => store.handleWorkouts({ device: 'X', workouts: { number: 1 } }),
+    /workouts must be an array/,
+  );
+});
+
 after(() => {
   try {
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });

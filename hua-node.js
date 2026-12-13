@@ -409,6 +409,9 @@ const server = http.createServer((req, res) => {
             case '/api/events': return store.json(res, 200, queue.handleEventPost(body));
             case '/api/planner/generate': {
               const dev = requestDevice(body.device || u.searchParams.get('device'));
+              if (body.week_start != null && !G.isValidIsoDate(body.week_start)) {
+                return store.json(res, 400, { error: 'week_start must be YYYY-MM-DD' });
+              }
               return aiPlanner
                 .generate(dev, { weekStart: body.week_start, force: body.force === true })
                 .then((out) => store.json(res, 200, out))
@@ -428,6 +431,12 @@ const server = http.createServer((req, res) => {
             }
             case '/api/planner/prefs': {
               const dev = requestDevice(body.device || u.searchParams.get('device'));
+              if (
+                body.prefs != null &&
+                (typeof body.prefs !== 'object' || Array.isArray(body.prefs))
+              ) {
+                return store.json(res, 400, { error: 'prefs must be an object' });
+              }
               return store.json(res, 200, { prefs: aiPlanner.savePrefs(dev, body.prefs || {}) });
             }
             case '/api/calendar/mark': {

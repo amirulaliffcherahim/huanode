@@ -127,10 +127,24 @@ function handleSchedulesGet(q) {
   return { device, count: schedules.length, schedules };
 }
 
+function isIsoDate(v) {
+  const value = String(v || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const t = Date.parse(value + 'T00:00:00Z');
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === value;
+}
+
 function handleEventPost(body) {
   const device = body.device || 'default';
+  const date = String(
+    body.date || new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
+  );
+  if (!isIsoDate(date)) throw new Error('date must be YYYY-MM-DD');
   const id = body.id || crypto.randomUUID();
   const distanceKm = Number(body.distanceKm ?? body.distance_km ?? 10);
+  if (!Number.isFinite(distanceKm) || distanceKm <= 0) {
+    throw new Error('distance_km must be a positive number');
+  }
   const targetRaw =
     body.target_time_s != null
       ? Number(body.target_time_s)
@@ -143,7 +157,7 @@ function handleEventPost(body) {
   const ev = {
     id,
     name: String(body.name || 'Race Event'),
-    date: String(body.date || new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10)),
+    date,
     distanceKm,
     // `targetMin` stays for older app builds; seconds is the canonical field.
     targetMin: targetTimeS != null ? targetTimeS / 60 : null,

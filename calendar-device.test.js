@@ -8,6 +8,7 @@ const { after } = require('node:test');
 const store = require('./health-store');
 const endurance = require('./endurance-store');
 const ai = require('./ai-planner');
+const queue = require('./sync-queue');
 
 const MAC = 'D8:CC:98:E7:18:77';
 
@@ -31,6 +32,14 @@ test('device=default resolves to the only workout bucket', async () => {
     Object.keys(byDefault.workouts).sort(),
     Object.keys(byMac.workouts).sort(),
   );
+});
+
+test('only legacy ids fall back; a typo stays isolated', () => {
+  // Exactly one workout bucket exists (the MAC), as on the live server.
+  assert.strictEqual(store.resolveDevice('workouts', 'default'), 'D8_CC_98_E7_18_77');
+  assert.strictEqual(store.resolveDevice('workouts', 'unknown'), 'D8_CC_98_E7_18_77');
+  assert.strictEqual(store.resolveDevice('workouts', 'TYPO-DEVICE'), 'TYPO-DEVICE');
+  assert.strictEqual(store.resolveDevice('workouts', 'D8:CC:98:E7:18:77'), MAC);
 });
 
 test('resolveDevice never guesses when several buckets exist', () => {
@@ -129,6 +138,30 @@ test('calendar reads agree for device=default and the MAC bucket', () => {
   assert.deepStrictEqual(viaDefault.done, viaMac.done);
   assert.strictEqual(viaDefault.marks.length, 1);
   assert.strictEqual(viaDefault.done.length, 1);
+});
+
+test('event distance must be a positive number', () => {
+  assert.throws(
+    () => queue.handleEventPost({ device: 'EV-DIST', name: 'Zero', date: '2027-02-01', distanceKm: 0 }),
+    /positive number/,
+  );
+  assert.throws(
+    () => queue.handleEventPost({ device: 'EV-DIST', name: 'NaN', date: '2027-02-01', distanceKm: 'abc' }),
+    /positive number/,
+  );
+});
+
+test('event writes reject impossible dates', () => {
+  assert.throws(
+    () => queue.handleEventPost({ device: 'EV-DATE', name: 'Bad', date: '2026-13-40' }),
+    /date must be YYYY-MM-DD/,
+  );
+  assert.throws(
+    () => queue.handleEventPost({ device: 'EV-DATE', name: 'Bad', date: '31/12/2026' }),
+    /date must be YYYY-MM-DD/,
+  );
+  const ok = queue.handleEventPost({ device: 'EV-DATE', name: 'Good', date: '2027-01-24' });
+  assert.strictEqual(ok.date, '2027-01-24');
 });
 
 after(() => {

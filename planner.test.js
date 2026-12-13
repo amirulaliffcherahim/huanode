@@ -473,6 +473,25 @@ test('dismissed dry-run weeks never block scheduled generation', () => {
   );
 });
 
+test('non-object prefs never persist numeric junk keys', () => {
+  ai.savePrefs('PREFS-JUNK', 'abc');
+  const prefs = ai.prefsOf('PREFS-JUNK');
+  assert.strictEqual('0' in prefs, false);
+  assert.strictEqual('1' in prefs, false);
+  assert.strictEqual(prefs.runs_per_week, 4);
+});
+
+test('invalid week_start is rejected, not a 500', async () => {
+  await assert.rejects(
+    ai.generate('WEEK-GUARD', { weekStart: 'not-a-date', force: true }),
+    /week_start must be YYYY-MM-DD/,
+  );
+  assert.strictEqual(G.isValidIsoDate('2027-01-18'), true);
+  assert.strictEqual(G.isValidIsoDate('2026-13-40'), false);
+  assert.strictEqual(G.isValidIsoDate('2026-02-30'), false);
+  assert.strictEqual(G.isValidIsoDate(''), false);
+});
+
 test('valley week cuts volume even with positive TSB', () => {
   const ctx = {
     ...fakeCtx,

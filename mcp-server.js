@@ -325,9 +325,19 @@ async function getCalendarTool({ device, from, to }) {
   return textResult(await buildCalendar(deviceOf(device), from || '', to || ''));
 }
 
+function isIsoDate(v) {
+  const value = String(v || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const t = Date.parse(value + 'T00:00:00Z');
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === value;
+}
+
 async function logCheckinOrPain({ device, date, body_part, severity, note, ran }) {
   const dev = deviceOf(device);
   const day = date || isoToday();
+  if (!isIsoDate(day)) {
+    return textResult({ ok: false, error: 'date must be YYYY-MM-DD' });
+  }
   const wrote = [];
   if (body_part || severity != null) {
     const row = {
@@ -431,6 +441,12 @@ async function proposeCalendarEdit({ device, ops }) {
   };
   const after = { events: before.events.slice(), sessions: before.sessions };
   for (const op of list) {
+    if (
+      (op.kind === 'event_add' || op.kind === 'event_update') &&
+      !isIsoDate(op.date)
+    ) {
+      return textResult({ ok: false, error: 'event date must be YYYY-MM-DD' });
+    }
     if (op.kind === 'event_add' || op.kind === 'event_update') {
       const ev = {
         id: op.id,
@@ -494,7 +510,11 @@ async function commitProposal({ confirmation_token }) {
     const results = [];
     for (const op of proposal.payload.ops) {
       if (op.kind === 'event_add' || op.kind === 'event_update') {
-        results.push(queue.handleEventPost({ ...op, device: dev }));
+        try {
+          results.push(queue.handleEventPost({ ...op, device: dev }));
+        } catch (err) {
+          results.push({ error: err.message });
+        }
       } else if (op.kind === 'event_delete') {
         results.push(queue.handleEventPost({ id: op.id, device: dev, deleted: true }));
       } else if (op.kind === 'session_add') {

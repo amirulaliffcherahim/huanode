@@ -217,6 +217,12 @@ function readJsonlForDevices(kind) {
 function resolveDevice(kind, device) {
   const want = String(device || 'default');
   if (fs.existsSync(fileFor(kind, want))) return want;
+  // Only the legacy placeholder ids fall back to the sole bucket. Any other
+  // unknown id stays isolated: a typo must never read or write the real
+  // athlete's data (the fuzz probe proved it did).
+  if (!['', 'default', 'unknown'].includes(want.trim().toLowerCase())) {
+    return want;
+  }
   const prefix = `${kind}-`;
   let found = null;
   for (const f of fs.readdirSync(DATA_DIR)) {
@@ -378,7 +384,7 @@ function handleSamplesGet(q) {
   const device = q.get('device') || 'default';
   const from = Number(q.get('from') || 0);
   const to = Number(q.get('to') || 0) || Number.MAX_SAFE_INTEGER;
-  const limit = Math.min(Number(q.get('limit') || 5000), 20000);
+  const limit = Math.max(1, Math.min(Number(q.get('limit') || 5000), 20000));
   let rows = readAll('samples', device).filter((r) => r.ts >= from && r.ts <= to);
   rows = dedupeBy(rows, (r) => r.ts).sort((a, b) => b.ts - a.ts).slice(0, limit);
   return { device, count: rows.length, samples: rows };
@@ -474,6 +480,9 @@ function handleSummary(q) {
 
 function handleWorkouts(body) {
   const device = body.device || 'default';
+  if (body.workouts != null && !Array.isArray(body.workouts)) {
+    throw new Error('workouts must be an array');
+  }
   const rows = (body.workouts || []).map((w) => ({
     number: Number(w.number || 0),
     startTime: Number(w.startTime || 0),
@@ -627,7 +636,7 @@ function compactWorkouts(device) {
 
 function handleWorkoutsGet(q) {
   const device = q.get('device') || 'default';
-  const limit = Math.min(Number(q.get('limit') || 100), 500);
+  const limit = Math.max(1, Math.min(Number(q.get('limit') || 100), 500));
   // Summaries only: hydrating a 1 Hz track per workout is what made a sync
   // read hundreds of megabytes. Route/detail callers ask readWorkoutByNumber.
   const all = dedupeBy(
@@ -654,7 +663,7 @@ function handleSleepStages(body) {
 function handleSleepStagesGet(q) {
   const device = q.get('device') || 'default';
   const since = Number(q.get('since') || 0);
-  const limit = Math.min(Number(q.get('limit') || 3000), 10000);
+  const limit = Math.max(1, Math.min(Number(q.get('limit') || 3000), 10000));
   const all = dedupeBy(
     readAll('sleep_stages', device).filter((r) => r.ts >= since),
     (r) => r.ts
@@ -682,7 +691,7 @@ function handleHrv(body) {
 function handleHrvGet(q) {
   const device = q.get('device') || 'default';
   const since = Number(q.get('since') || 0);
-  const limit = Math.min(Number(q.get('limit') || 180), 1000);
+  const limit = Math.max(1, Math.min(Number(q.get('limit') || 180), 1000));
   const all = dedupeBy(
     readAll('hrv', device).filter((r) => r.ts >= since),
     (r) => r.ts

@@ -101,7 +101,11 @@ function prefsOf(device) {
 }
 
 function sanitizePrefs(patch) {
-  const out = { ...(patch || {}) };
+  // A string/array here used to spread into numeric keys and persist junk.
+  const out =
+    patch && typeof patch === 'object' && !Array.isArray(patch)
+      ? { ...patch }
+      : {};
   if ('min_rest_days' in out) out.min_rest_days = clampMinRest(out.min_rest_days);
   if ('am_pm_order' in out && !['auto', 'run_am_strength_pm', 'strength_am_run_pm'].includes(out.am_pm_order)) {
     out.am_pm_order = 'auto';
@@ -866,6 +870,9 @@ function buildMessages(ctx, env, prefs, violations) {
 }
 
 async function generate(device, opts = {}) {
+  if (opts.weekStart && !G.isValidIsoDate(opts.weekStart)) {
+    throw new Error('week_start must be YYYY-MM-DD');
+  }
   const prefs = prefsOf(device);
   const ctx = await G.buildContext(device, { weekStart: opts.weekStart });
   const env = G.computeEnvelope(ctx, prefs);
