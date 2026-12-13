@@ -30,6 +30,16 @@ CALISTHENICS STYLE: skill and strength progressions, low reps, high quality:
 planche lean / tuck planche, wall handstand + freestanding attempts, L-sit,
 Bulgarian split squat (3-5 reps, weighted or tempo), weighted pull-ups,
 pseudo-planche push-ups. No high-rep circuit burnouts unless asked.
+RACE CALENDAR (season.events): every goal race with date, distance, target
+   time and the goal pace it implies. Plan toward the nearest race: no long run
+   or heavy lower body within 48 h, the day before easy or rest, race day is the
+   week's one hard run. Later races set the block being built now - never ignore
+   a race because it is months away.
+LAST WEEK (last_week): what actually happened - km, longest run, rest days,
+   sessions done vs planned. Start from reality: do not raise volume after a low
+   week or a missed block, and say in coach_summary how the week was adapted.
+THE ATHLETE'S OWN RULE (custom_rule): follow it for style and timing, but
+   never at the cost of the guardrails.
 RULES: never invent paces, kilometres, citations or medical advice. Use only
 the guardrail envelope values supplied. Output strict json only, exactly this shape:
 {"week_start":"2026-12-21","coach_summary":"...","guardrails_applied":["..."],"days":[{"date":"2026-12-21","sessions":[{"type":"run","title":"Easy aerobic run","intensity":"easy","duration_min":30,"distance_km":4,"pace_band":"7'14\"-8'36\"/km","details":"4 km easy","rationale":"Seiler 80/20","evidence_ref":"Seiler 2010"}]}]}
@@ -203,11 +213,14 @@ function validatePlan(plan, env, prefs, weekStart) {
       if (s.type === 'run') {
         runs++;
         const km = Number(s.distance_km) || 0;
-        totalKm += km;
-        if (km > env.max_single_run_km + 0.01) {
+        const isRace = s.intensity === 'race';
+        // A race is the athlete's fixed commitment: its distance is not
+        // training volume and cannot be trimmed by the caps.
+        if (!isRace) totalKm += km;
+        if (!isRace && km > env.max_single_run_km + 0.01) {
           errors.push(`${d.date}: run ${km} km exceeds single-run cap ${env.max_single_run_km}`);
         }
-        if (env.intensity_gate === 'easy_only' && isQualityRun(s)) {
+        if (!isRace && env.intensity_gate === 'easy_only' && isQualityRun(s)) {
           errors.push(`${d.date}: quality run not allowed while intensity gate is easy_only`);
         }
       }
@@ -304,6 +317,9 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
   const restIdx = new Set(unlocked.slice(unlocked.length - extraRest).map((x) => x.i));
   const active = unlocked.filter((x) => !restIdx.has(x.i));
   const runsWant = Math.min(Math.max(1, Number(env.runs_per_week) || 1), active.length);
+  // A race on this week's calendar owns its day and the one before it.
+  const race = env.race || null;
+  const raceI = race ? Number(race.index) : -1;
 
   // Run days: quality days first, then spread the rest evenly.
   const runIdx = new Set();
@@ -337,7 +353,19 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
     if (drop != null) runIdx.delete(drop);
     runIdx.add(lastActive.i);
   }
-  const longI = lastActive ? lastActive.i : 6;
+  if (raceI >= 0) {
+    runIdx.add(raceI);
+    while (runIdx.size > Math.max(1, runsWant)) {
+      const drop = [...runIdx].filter((i) => i !== raceI).sort((a, b) => a - b)[0];
+      if (drop == null) break;
+      runIdx.delete(drop);
+    }
+  }
+  let longI = lastActive ? lastActive.i : 6;
+  if (longI === raceI) {
+    const before = [...runIdx].filter((i) => i !== raceI).sort((a, b) => a - b).pop();
+    longI = before != null ? before : -1;
+  }
   // Two quality runs side by side (Sunday wraps onto Monday) are not a plan:
   // keep the earlier one, the other stays an easy run.
   const qualityDays = [...runIdx]
@@ -348,12 +376,25 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
     const tooClose = [...keptQuality].some((k) => (k + 1) % 7 === i || (i + 1) % 7 === k);
     if (!tooClose) keptQuality.add(i);
   }
+  if (raceI >= 0) {
+    // Race day is the one hard run; its neighbours stay easy.
+    keptQuality.delete(raceI);
+    keptQuality.delete((raceI + 6) % 7);
+    keptQuality.delete((raceI + 1) % 7);
+  }
   const isQualityDay = (i) => keptQuality.has(i);
 
   // Calisthenics: standalone days first, then hard run days (hard days hard).
   // The long run is easy, so it can never host the heavy block.
-  const qualityRunDays = [...runIdx].filter(isQualityDay).filter((i) => i !== longI);
-  const standalone = active.filter((x) => !runIdx.has(x.i));
+  const blockedByRace = new Set(
+    raceI >= 0 ? [raceI, raceI - 1].filter((i) => i >= 0) : [],
+  );
+  const qualityRunDays = [...runIdx]
+    .filter(isQualityDay)
+    .filter((i) => i !== longI && !blockedByRace.has(i));
+  const standalone = active.filter(
+    (x) => !runIdx.has(x.i) && !blockedByRace.has(x.i),
+  );
   const calWant = Math.min(
     Math.max(0, Number(env.calisthenics_per_week) || 0),
     standalone.length + qualityRunDays.length,
@@ -373,13 +414,33 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
   const days = DAY_ORDER.map((label, i) => {
     const date = dayDate(weekStart, i);
     const sessions = [];
-    const isRun = runIdx.has(i);
+    const isRace = i === raceI;
+    const isRun = runIdx.has(i) && !isRace;
     const isCal = calIdx.has(i);
     const isDouble = isRun && isCal;
     const isQuality = isRun && isQualityDay(i) && i !== longI;
     const isLong = isRun && i === longI;
     const runSlot = split ? (isDouble && order === 'strength_am_run_pm' ? 'evening' : 'morning') : null;
     const calSlot = split ? (isDouble && order === 'strength_am_run_pm' ? 'morning' : 'evening') : null;
+
+    if (isRace) {
+      sessions.push({
+        type: 'run',
+        title: race.name || 'Race day',
+        intensity: 'race',
+        duration_min:
+          Number(race.target_min) ||
+          Math.round((Number(race.distance_km) || 10) * 6),
+        distance_km: Number(race.distance_km) || null,
+        pace_band: race.goal_pace_sec_per_km
+          ? fmtPace(Number(race.goal_pace_sec_per_km), Number(race.goal_pace_sec_per_km))
+          : null,
+        details: 'Race day: run the goal you entered, no extra volume before or after',
+        rationale: 'Race day is the one hard run; everything else supports it.',
+        evidence_ref: 'Seiler 2010',
+        ...(split ? { slot: 'morning' } : {}),
+      });
+    }
 
     if (isRun) {
       const remaining = Math.max(
@@ -616,6 +677,8 @@ function buildMessages(ctx, env, prefs, violations) {
       pain: ctx.recentPain,
       next_event: ctx.nextEvent,
       days_to_race: ctx.daysToRace,
+      events: ctx.events || [],
+      last_week: ctx.lastWeek || null,
     },
     preferences: prefs,
     custom_rule: String(prefs.custom_rule || '').slice(0, 160) || null,

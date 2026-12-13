@@ -94,12 +94,64 @@ async function buildContext(device, opts = {}) {
   ) || null;
 
   const events = (queue.handleEventsGet(new URLSearchParams({ device })).events || [])
-    .filter((e) => e.date && e.date >= isoDate(today))
+    .filter((e) => e.date && e.date >= isoDate(today) && !e.deleted)
     .sort((x, y) => (x.date < y.date ? -1 : 1));
-  const nextEvent = events[0] || null;
-  const daysToRace = nextEvent
-    ? Math.ceil((Date.parse(nextEvent.date + 'T00:00:00Z') - Date.now()) / 86400000)
-    : null;
+  // Every race on the calendar, not just the next one: a season is planned as
+  // a sequence, and each goal carries the pace it demands.
+  const upcomingEvents = events.slice(0, 12).map((e) => {
+    const km = Number(e.distanceKm) || null;
+    const targetMin = e.targetMin != null ? Number(e.targetMin) : null;
+    return {
+      name: e.name || 'Race',
+      date: e.date,
+      distance_km: km,
+      target_min: targetMin,
+      goal_pace_sec_per_km:
+        targetMin && km ? Math.round((targetMin * 60) / km) : null,
+      days_to: Math.ceil((Date.parse(e.date + 'T00:00:00Z') - Date.now()) / 86400000),
+    };
+  });
+  const nextEvent = upcomingEvents[0] || null;
+  const daysToRace = nextEvent ? nextEvent.days_to : null;
+
+  // Last week, as it actually happened: the model plans forward from this, not
+  // from a fantasy starting point.
+  const weekStartMs = Date.parse((opts.weekStart || nextMonday()) + 'T00:00:00Z');
+  const lastStart = isoDate(new Date(weekStartMs - 7 * 86400000));
+  const lastEnd = isoDate(new Date(weekStartMs - 86400000));
+  const lastDays = days.filter((d) => d.date >= lastStart && d.date <= lastEnd);
+  const lastKm = Math.round(
+    lastDays.reduce((n, d) => n + (d.activity?.run_distance_m || 0) / 1000, 0) * 10,
+  ) / 10;
+  const lastLongKm = Math.round(
+    lastDays.reduce(
+      (m, d) => Math.max(m, (d.activity?.run_distance_m || 0) / 1000),
+      0,
+    ) * 10,
+  ) / 10;
+  const lastRunDays = lastDays.filter((d) => (d.activity?.run_distance_m || 0) > 0).length;
+  const lastPlanned = store
+    .readAll('planner_sessions', device)
+    .filter((s) => s.date >= lastStart && s.date <= lastEnd).length;
+  const lastDone = store
+    .dedupeBy(
+      store.readAll('planner_session_done', device),
+      (r) => r.session_id || r.date + '|' + r.title,
+    )
+    .filter((r) => r.done && r.date >= lastStart && r.date <= lastEnd).length;
+  const lastWeek = {
+    start: lastStart,
+    end: lastEnd,
+    km: lastKm,
+    long_run_km: lastLongKm,
+    run_days: lastRunDays,
+    rest_days: Math.max(0, 7 - lastRunDays),
+    planned_sessions: lastPlanned,
+    done_sessions: lastDone,
+    adherence_pct: lastPlanned
+      ? Math.round((Math.min(lastDone, lastPlanned) / lastPlanned) * 100)
+      : null,
+  };
 
   const vdot = latest.fitness?.vdot_current || endurance.getProfile().vdot?.current_vdot || 30.8;
   const paces = science.vdotTrainingPaces(vdot).zones;
@@ -129,6 +181,8 @@ async function buildContext(device, opts = {}) {
     recentPain,
     nextEvent,
     daysToRace,
+    events: upcomingEvents,
+    lastWeek,
     safeMaxKm,
     projection: latest.fitness?.predictions_s || null,
   };
@@ -199,10 +253,27 @@ function computeEnvelope(ctx, prefs = {}) {
     6,
     activeDays,
   );
+  // A race inside the week owns its day and the day before: no strength block
+  // there, and race day itself is the hard run.
+  const weekStartIso = ctx.weekStart || nextMonday();
+  const isoAt = (i) =>
+    isoDate(new Date(Date.parse(weekStartIso + 'T00:00:00Z') + i * 86400000));
+  const raceIndex = (ctx.events || []).findIndex((e) =>
+    DAYS.some((_, i) => isoAt(i) === e.date),
+  );
+  const raceDayIdx =
+    raceIndex >= 0
+      ? DAYS.findIndex((_, i) => isoAt(i) === (ctx.events || [])[raceIndex].date)
+      : -1;
+  const race =
+    raceIndex >= 0 ? { index: raceDayIdx, ...(ctx.events || [])[raceIndex] } : null;
+  const raceBlocked = new Set(
+    raceDayIdx >= 0 ? [DAYS[raceDayIdx], DAYS[raceDayIdx - 1]].filter(Boolean) : [],
+  );
   // Heavy strength rides a standalone day or a hard run day. The long run is
   // easy, so it can never host it.
   const calHostDays = (intensityGate === 'easy_only' ? [] : qualityDays).filter(
-    (d) => !extraRestSet.has(d) && d !== longRunDay,
+    (d) => !extraRestSet.has(d) && d !== longRunDay && !raceBlocked.has(d),
   );
 
   return {
@@ -233,6 +304,7 @@ function computeEnvelope(ctx, prefs = {}) {
       ? prefs.am_pm_order
       : 'auto',
     hard_days_hard: prefs.hard_days_hard !== false,
+    race,
     // Rest days remove slots, so the achievable counts shrink with them. Heavy
     // strength needs its own day or a hard run day (hard days hard).
     runs_per_week: runsCap,

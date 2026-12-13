@@ -258,6 +258,66 @@ test('daily mobility never consumes a full rest day', () => {
   }
 });
 
+test('race week: race day is the hard run and the caps do not trim it', () => {
+  const raceDate = '2026-12-17'; // Thursday of the 2026-12-14 week
+  const raceEvent = {
+    name: 'City 10K',
+    date: raceDate,
+    distance_km: 10,
+    target_min: 50,
+    goal_pace_sec_per_km: 300,
+    days_to: 3,
+  };
+  const ctx = { ...fakeCtx, events: [raceEvent] };
+  const p = { ...prefs, min_rest_days: 1 };
+  const env = G.computeEnvelope(ctx, p);
+  assert.strictEqual(env.race.index, 3);
+  const plan = ai.deterministicPlan(ctx, env, p, ctx.weekStart);
+  const raceDay = plan.days[3];
+  const race = raceDay.sessions.find((s) => s.intensity === 'race');
+  assert.ok(race, 'race session missing');
+  assert.strictEqual(race.distance_km, 10);
+  assert.strictEqual(race.pace_band, "5'00\"-5'00\"/km");
+  assert.strictEqual(raceDay.day_intensity, 'hard');
+  // Nothing heavy the day before, and no strength on the race day itself.
+  assert.ok(!raceDay.sessions.some((s) => s.type === 'calisthenics'));
+  assert.ok(!plan.days[2].sessions.some((s) => s.type === 'calisthenics'));
+  assert.deepStrictEqual(
+    ai.validatePlan(plan, env, p, ctx.weekStart).errors,
+    [],
+  );
+
+  // A half marathon goal is exempt from the single-run cap and is not counted
+  // as training volume.
+  const halfEvent = { ...raceEvent, name: 'Half', distance_km: 21.1, target_min: 140 };
+  const halfCtx = { ...fakeCtx, events: [halfEvent] };
+  const halfEnv = G.computeEnvelope(halfCtx, p);
+  const halfPlan = ai.deterministicPlan(halfCtx, halfEnv, p, halfCtx.weekStart);
+  const halfCheck = ai.validatePlan(halfPlan, halfEnv, p, halfCtx.weekStart);
+  assert.deepStrictEqual(halfCheck.errors, []);
+  assert.ok(halfCheck.totalKm <= halfEnv.max_weekly_km + 0.01);
+});
+
+test('prompt carries the season, last week and the athlete rule', () => {
+  const ctx = {
+    ...fakeCtx,
+    events: [
+      { name: 'City 10K', date: '2026-12-17', distance_km: 10, target_min: 50, goal_pace_sec_per_km: 300, days_to: 3 },
+      { name: 'Half in March', date: '2027-03-14', distance_km: 21.1, target_min: 140, goal_pace_sec_per_km: 397, days_to: 90 },
+    ],
+    lastWeek: { start: '2026-12-07', end: '2026-12-13', km: 12.4, long_run_km: 5, run_days: 3, rest_days: 4, planned_sessions: 6, done_sessions: 4, adherence_pct: 67 },
+  };
+  const p = { ...prefs, custom_rule: 'No running before 7am.' };
+  const env = G.computeEnvelope(ctx, p);
+  const messages = ai.buildMessages(ctx, env, p);
+  const user = JSON.parse(messages[1].content);
+  assert.strictEqual(user.custom_rule, 'No running before 7am.');
+  assert.strictEqual(user.athlete_14d.events.length, 2);
+  assert.strictEqual(user.athlete_14d.events[1].goal_pace_sec_per_km, 397);
+  assert.strictEqual(user.athlete_14d.last_week.adherence_pct, 67);
+  assert.ok(messages[0].content.includes('RACE CALENDAR'));
+});
+
 test('generate without API key falls back to deterministic and accepts into sessions', async () => {
   delete process.env.DEEPSEEK_API_KEY;
   const out = await ai.generate('PLANNER-TEST', { weekStart: '2026-12-14', force: true });
