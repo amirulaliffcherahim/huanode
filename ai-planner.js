@@ -57,7 +57,8 @@ SLEEP (sleep_quality, target_bedtime, target_wake_time): every PM session
    quality is watch/debt or bedtime consistency SD > 45 min, give concrete
    routine fixes (consistent 90-min-cycle bedtime, earlier PM finish, no
    caffeine after the cutoff, cool/dark/screen-free wind-down).
-RULES: never invent paces, kilometres, citations or medical advice. Use only
+SESSION FIELDS: every day object must include day_intensity (hard|easy|rest) that matches its sessions (hard = quality run or heavy strength). Every PM (evening) session must include finish_by exactly equal to the pm_finish_by value. Sessions may include caffeine_allowed (true only where the policy allows) and fueling_cue only for runs >= 60 min or race day.
+HARD CONSTRAINTS: in a race week the race counts as one of runs_per_week; set caffeine_allowed to false unless the policy blocked_reason is null and the session is an AM hard/long run; the SUM of distance_km over every run must be <= max_weekly_km (keep each run at or below km_per_run_max); never put a run or calisthenics on a locked rest day; hit runs_per_week and calisthenics_per_week exactly; heavy strength only on a quality-run day, never on an easy run day; total km and every single run stay under the caps. RULES: never invent paces, kilometres, citations or medical advice. Use only
 the guardrail envelope values supplied. Output strict json only, exactly this shape:
 {"week_start":"2026-12-21","coach_summary":"...","guardrails_applied":["..."],"days":[{"date":"2026-12-21","sessions":[{"type":"run","title":"Easy aerobic run","intensity":"easy","duration_min":30,"distance_km":4,"pace_band":"7'14\"-8'36\"/km","details":"4 km easy","rationale":"Seiler 80/20","evidence_ref":"Seiler 2010"}]}]}
 All 7 days must be present, each with a sessions array.`;
@@ -225,7 +226,8 @@ function validatePlan(plan, env, prefs, weekStart) {
     } else if (d.day_intensity != null && d.day_intensity !== f.intensity) {
       errors.push(`${d.date}: day_intensity ${d.day_intensity} but the day is ${f.intensity}`);
     }
-    if ((prefs.rest_days || []).includes(dayName)) {
+    const isRaceDate = env.race && env.race.date === d.date;
+    if (!isRaceDate && (prefs.rest_days || []).includes(dayName)) {
       for (const s of f.sessions) {
         if (s.type === 'run' || s.type === 'calisthenics') {
           errors.push(`${d.date} is a locked rest day but has ${s.type}`);
@@ -816,6 +818,22 @@ function buildMessages(ctx, env, prefs, violations) {
       'every day has day_intensity hard|easy|rest; every session has session_id, and slot morning|evening when the day has two sessions',
     guardrails: env,
     week_start: ctx.weekStart,
+    hard_constraints: {
+      locked_rest_days: prefs.rest_days || [],
+      min_full_rest_days: env.min_rest_days,
+      max_weekly_km: env.max_weekly_km,
+      max_single_run_km: env.max_single_run_km,
+      km_per_run_max: Math.floor((Number(env.max_weekly_km) / Math.max(1, Number(env.runs_per_week) || 1)) * 10) / 10,
+      runs_per_week: env.runs_per_week,
+      calisthenics_per_week: env.calisthenics_per_week,
+      intensity_gate: env.intensity_gate,
+      block_phase: env.block_phase,
+      lower_body_strength: env.lower_body_strength,
+      pm_finish_by: env.pm_finish_by,
+      race_day: env.race ? { date: env.race.date, distance_km: env.race.distance_km } : null,
+      non_race_km_cap: env.non_race_km_cap,
+      valley_week: Boolean(env.wave && env.wave.is_valley_week),
+    },
     must_use_dates: DAY_ORDER.map((d, i) => dayDate(ctx.weekStart, i)),
     retry_violations: violations || null,
   };

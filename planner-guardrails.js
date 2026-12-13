@@ -607,7 +607,10 @@ function computeEnvelope(ctx, prefs = {}) {
   }
   // A planned valley is a 20-25% cut even when TSB looks fresh: adaptation is
   // where the block is absorbed, and it is what makes an N=1 trial readable.
-  if (wave?.is_valley_week) {
+  if (
+    wave?.is_valley_week &&
+    (block === 'base' || block === 'build' || block === 'peak')
+  ) {
     cap = Math.max(4, Math.round(cap * 0.78 * 10) / 10);
   }
   const lockedRestDays = (prefs.rest_days || []).filter((d) => DAYS.includes(d));
@@ -636,11 +639,15 @@ function computeEnvelope(ctx, prefs = {}) {
   const longRunDay = [...unlockedDays]
     .filter((d) => !extraRestSet.has(d))
     .pop();
-  const runsCap = Math.min(
+  let runsCap = Math.min(
     Math.max(Number(prefs.runs_per_week) || 4, 2),
     6,
     activeDays,
   );
+  // Race week: the race is one run; only short shakeouts fit the reduced cap.
+  if (nonRaceCap != null) {
+    runsCap = Math.min(runsCap, 1 + Math.max(1, Math.floor(nonRaceCap / 2)));
+  }
   // A race inside the week owns its day and the day before: no strength block
   // there, and race day itself is the hard run.
   const weekStartIso = ctx.weekStart || nextMonday();
