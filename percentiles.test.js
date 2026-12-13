@@ -33,3 +33,17 @@ test('Malaysian BMI note never invents a percentile', () => {
   assert.strictEqual(out.percentile, null);
   assert.match(out.note, /45\.6 %/);
 });
+
+test('percentile report memoises per device and invalidates on write', async () => {
+  let calls = 0;
+  const build = async () => ({ n: ++calls });
+  const first = await P.cachedReport('DEV-A', build);
+  const second = await P.cachedReport('DEV-A', build);
+  const other = await P.cachedReport('DEV-B', build);
+  assert.strictEqual(first.n, 1);
+  assert.strictEqual(second.n, 1, 'same device must reuse the report');
+  assert.strictEqual(other.n, 2, 'devices must not share a cache entry');
+  P.invalidateReportCache('DEV-A');
+  const after = await P.cachedReport('DEV-A', build);
+  assert.strictEqual(after.n, 3, 'invalidate must force a rebuild');
+});

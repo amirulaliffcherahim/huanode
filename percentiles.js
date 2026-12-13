@@ -265,4 +265,36 @@ function buildReport({ profile, physiology, predictions }) {
   return out;
 }
 
-module.exports = { buildReport, vo2maxPercentile, speedPercentile, bmiLocal };
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const _reportCache = new Map(); // device -> { at, value }
+
+/**
+ * 5-minute per-device memo. The report reads the whole PMC + analytics, the
+ * slowest endpoint the app calls; reopening Data must not pay for it twice.
+ * Only successful reports are cached.
+ */
+function cachedReport(device, build) {
+  const hit = _reportCache.get(device);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return Promise.resolve(hit.value);
+  const out = Promise.resolve().then(build);
+  out.then(
+    (value) => _reportCache.set(device, { at: Date.now(), value }),
+    () => {},
+  );
+  return out;
+}
+
+/** A workout/sync write changes the inputs, so drop the memo. */
+function invalidateReportCache(device) {
+  if (device) _reportCache.delete(device);
+  else _reportCache.clear();
+}
+
+module.exports = {
+  buildReport,
+  vo2maxPercentile,
+  speedPercentile,
+  bmiLocal,
+  cachedReport,
+  invalidateReportCache,
+};

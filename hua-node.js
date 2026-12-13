@@ -255,6 +255,8 @@ const server = http.createServer((req, res) => {
             case '/api/health/totals': return store.json(res, 200, store.handleTotals(body));
             case '/api/health/workouts': {
               const out = store.handleWorkouts(body);
+              // New workouts change the percentile inputs.
+              percentiles.invalidateReportCache(body.device || 'default');
               // Fire-and-forget: the push runs on its own serialized queue so
               // this response is never held open. Disabled unless
               // STRAVA_AUTO_PUSH=1 (see strava-pusher.enqueueAutoPush).
@@ -357,7 +359,11 @@ const server = http.createServer((req, res) => {
         try {
           switch (u.pathname) {
             case '/api/sync/queue': return store.json(res, 200, queue.handleQueuePost(body));
-            case '/api/sync/ack': return store.json(res, 200, queue.handleAckPost(body));
+            case '/api/sync/ack': {
+              // A completed sync can add workouts; drop the percentile memo.
+              percentiles.invalidateReportCache(body.device || 'default');
+              return store.json(res, 200, queue.handleAckPost(body));
+            }
             case '/api/workouts/plans': return store.json(res, 200, queue.handlePlanPost(body));
             case '/api/workouts/schedule': return store.json(res, 200, queue.handleSchedulePost(body));
             case '/api/events': return store.json(res, 200, queue.handleEventPost(body));
@@ -556,17 +562,15 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/api/analytics/percentiles' && req.method === 'GET') {
       // Same numbers the app shows: run-calibrated VDOT and its race
       // predictions, falling back to the HR-derived VO2max estimate.
-      return endurance
-        .getPmcResponse(30, device)
-        .then((pmc) => {
-          const day = pmc.latest_day || {};
-          const vdot = day.fitness && day.fitness.vdot_current;
-          const preds = (day.fitness && day.fitness.predictions_s) || {};
-          const a = analytics.handleAnalytics(new URLSearchParams({ device, days: '30' }));
-          return store.json(
-            res,
-            200,
-            percentiles.buildReport({
+      // Memoised per device for 5 minutes; workout/sync writes invalidate it.
+      return percentiles
+        .cachedReport(device, () =>
+          endurance.getPmcResponse(30, device).then((pmc) => {
+            const day = pmc.latest_day || {};
+            const vdot = day.fitness && day.fitness.vdot_current;
+            const preds = (day.fitness && day.fitness.predictions_s) || {};
+            const a = analytics.handleAnalytics(new URLSearchParams({ device, days: '30' }));
+            return percentiles.buildReport({
               profile: endurance.getProfile(),
               physiology: {
                 ...a.physiology,
@@ -578,9 +582,10 @@ const server = http.createServer((req, res) => {
                 t10kSec: preds['10k'] || a.predictions.t10kSec,
                 tHalfSec: preds['hm'] || a.predictions.tHalfSec,
               },
-            }),
-          );
-        })
+            });
+          }),
+        )
+        .then((report) => store.json(res, 200, report))
         .catch((e) => store.json(res, 500, { error: e.message }));
     }
     if (u.pathname.startsWith('/api/analytics/run/') && req.method === 'GET') {
