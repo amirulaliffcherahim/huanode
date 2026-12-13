@@ -130,6 +130,10 @@ async function getCoachingRules({ device }) {
     target_event: ctx.target_event,
     aimed_race_pace: ctx.aimed_race_pace,
     lower_body_strength: env.lower_body_strength,
+    wave: env.wave,
+    running_iq: env.running_iq || ctx.running_iq || null,
+    ergogenic_policy: env.ergogenic_policy,
+    sleep_quality: env.sleep_quality,
     envelope: env,
   });
 }
@@ -137,6 +141,7 @@ async function getCoachingRules({ device }) {
 async function getMorningCheckin({ device }) {
   const dev = deviceOf(device);
   const today = isoToday();
+  const { env } = await contextAndEnvelope(dev);
   const a = analytics.handleAnalytics(new URLSearchParams({ device: dev, days: '7' }));
   const pmc = await endurance.getPmcResponse(7, dev);
   const latest = pmc.latest_day || {};
@@ -175,6 +180,10 @@ async function getMorningCheckin({ device }) {
     pain: cal.pain,
     events: cal.events,
     next_event: cal.next_event,
+    wave: env.wave,
+    running_iq: env.running_iq || null,
+    ergogenic_policy: env.ergogenic_policy,
+    sleep_quality: env.sleep_quality,
     sessions_today: cal.sessions.filter((s) => s.date === today),
     sessions_done_today: cal.session_done.filter((s) => s.date === today),
   });
@@ -284,6 +293,11 @@ async function getFitnessSummary({ device }) {
       hard_pct: pct((zz.z4 || 0) + (zz.z5 || 0)),
     },
     percentiles: report,
+    running_iq: require('./running-iq').coachingContext(dev),
+    wave: (() => {
+      const rows = store.readAll('planner_wave', dev).sort((a, b) => (a.week_start < b.week_start ? -1 : 1));
+      return rows.length ? rows[rows.length - 1] : null;
+    })(),
   });
 }
 

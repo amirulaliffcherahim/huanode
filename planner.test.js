@@ -426,6 +426,92 @@ test('absorption week trims a build cap instead of adding volume', () => {
   assert.ok(fresh.max_weekly_km > env.max_weekly_km);
 });
 
+test('valley week cuts volume even with positive TSB', () => {
+  const ctx = {
+    ...fakeCtx,
+    tsb: 12,
+    block_phase: 'build',
+    previous_month: { avg_km_4w: 20, needs_absorption_week: false },
+    wave: { wave_pattern: '3:1', wave_week: 2, load_weeks: 3, is_valley_week: false },
+  };
+  const load = G.computeEnvelope(ctx, prefs);
+  const valley = G.computeEnvelope(
+    { ...ctx, wave: { ...ctx.wave, wave_week: 4, is_valley_week: true } },
+    prefs,
+  );
+  assert.ok(valley.max_weekly_km < load.max_weekly_km, 'valley must cut the cap');
+  assert.ok(
+    valley.max_weekly_km <= load.max_weekly_km * 0.8,
+    `valley ${valley.max_weekly_km} vs load ${load.max_weekly_km}`,
+  );
+  assert.ok(valley.quality_days.length <= 1);
+});
+
+test('caffeine is gated, capped by weight, and off in valleys', () => {
+  const policy = G.ergogenicPolicy({
+    weightKg: 90,
+    sleepDebt: false,
+    easyOnly: false,
+    prefs: { caffeine_enabled: true },
+  });
+  assert.strictEqual(policy.caffeine.optional_dose_mg, 270);
+  assert.strictEqual(
+    G.sessionCaffeineAllowed('morning', 'threshold', { policy }),
+    true,
+  );
+  assert.strictEqual(
+    G.sessionCaffeineAllowed('morning', 'easy', { policy }),
+    false,
+  );
+  assert.strictEqual(
+    G.sessionCaffeineAllowed('evening', 'threshold', { policy }),
+    false,
+  );
+  assert.strictEqual(
+    G.sessionCaffeineAllowed('morning', 'threshold', { policy, valley: true }),
+    false,
+  );
+  const heavy = G.ergogenicPolicy({
+    weightKg: 140,
+    sleepDebt: false,
+    easyOnly: false,
+    prefs: {},
+  });
+  assert.strictEqual(heavy.caffeine.optional_dose_mg, 350);
+  const debt = G.ergogenicPolicy({
+    weightKg: 70,
+    sleepDebt: true,
+    easyOnly: false,
+    prefs: {},
+  });
+  assert.strictEqual(debt.caffeine.blocked_reason, 'sleep_debt');
+  assert.strictEqual(
+    G.sessionCaffeineAllowed('morning', 'threshold', { policy: debt }),
+    false,
+  );
+});
+
+test('PM sessions carry the pre-bedtime finish_by and the validator enforces it', () => {
+  const p = { ...prefs, target_bedtime: '23:00', am_pm_order: 'strength_am_run_pm' };
+  const env = G.computeEnvelope({ ...fakeCtx }, p);
+  assert.strictEqual(env.pm_finish_by, '20:15');
+  const plan = ai.deterministicPlan(fakeCtx, env, p, fakeCtx.weekStart);
+  for (const d of plan.days) {
+    for (const s of d.sessions) {
+      if (s.slot === 'evening') assert.strictEqual(s.finish_by, '20:15');
+    }
+  }
+  assert.deepStrictEqual(ai.validatePlan(plan, env, p, fakeCtx.weekStart).errors, []);
+
+  const broken = JSON.parse(JSON.stringify(plan));
+  const pm = broken.days
+    .flatMap((d) => d.sessions)
+    .find((s) => s.slot === 'evening');
+  pm.finish_by = '22:45';
+  const out = ai.validatePlan(broken, env, p, fakeCtx.weekStart);
+  assert.ok(out.errors.some((e) => e.includes('finish_by')));
+});
+
 test('generate without API key falls back to deterministic and accepts into sessions', async () => {
   delete process.env.DEEPSEEK_API_KEY;
   const out = await ai.generate('PLANNER-TEST', { weekStart: '2026-12-14', force: true });

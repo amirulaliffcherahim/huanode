@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const store = require('./health-store');
 const G = require('./planner-guardrails');
+const C = require('./planner-guardrails');
 
 const KB = `You are a running + calisthenics coach working inside strict,
 server-computed guardrails.
@@ -40,6 +41,22 @@ LAST WEEK (last_week): what actually happened - km, longest run, rest days,
    week or a missed block, and say in coach_summary how the week was adapted.
 THE ATHLETE'S OWN RULE (custom_rule): follow it for style and timing, but
    never at the cost of the guardrails.
+RUNNING IQ (running_iq): double down on responder protocols; pivot away from
+   neutral or high_cost protocols; never discard a confounded one without a
+   retest; summarise the completed block's deltas in coach_summary on valley weeks.
+WAVE (wave): the wave pattern is 3:1 (or 2:1 when the block was rough). A
+   valley week cuts volume ~20-25% and lightens intensity even if TSB is fresh.
+FUELING (ergogenic_policy): carbs/isotonic gel for runs >= 60-75 min and race
+   day; practise race fueling on Peak long runs. Caffeine is optional, never
+   mandatory, only for AM hard/long/race sessions, never on easy runs, PM
+   sessions, valley weeks or during sleep debt, capped at the policy dose, and
+   never a new untested race-day dose. Never recommend exogenous ketones or
+   unproven supplements.
+SLEEP (sleep_quality, target_bedtime, target_wake_time): every PM session
+   carries finish_by, at least 2.5-3 h before the target bedtime. When sleep
+   quality is watch/debt or bedtime consistency SD > 45 min, give concrete
+   routine fixes (consistent 90-min-cycle bedtime, earlier PM finish, no
+   caffeine after the cutoff, cool/dark/screen-free wind-down).
 RULES: never invent paces, kilometres, citations or medical advice. Use only
 the guardrail envelope values supplied. Output strict json only, exactly this shape:
 {"week_start":"2026-12-21","coach_summary":"...","guardrails_applied":["..."],"days":[{"date":"2026-12-21","sessions":[{"type":"run","title":"Easy aerobic run","intensity":"easy","duration_min":30,"distance_km":4,"pace_band":"7'14\"-8'36\"/km","details":"4 km easy","rationale":"Seiler 80/20","evidence_ref":"Seiler 2010"}]}]}
@@ -62,6 +79,11 @@ const DEFAULT_PREFS = {
   min_rest_days: 1,
   hard_days_hard: true,
   custom_rule: '',
+  fueling_cues_enabled: true,
+  caffeine_enabled: true,
+  caffeine_cutoff_hour: 12,
+  target_bedtime: '23:00',
+  target_wake_time: '06:30',
 };
 
 const DAY_ORDER = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -86,6 +108,16 @@ function sanitizePrefs(patch) {
   if ('am_pm_split' in out) out.am_pm_split = out.am_pm_split !== false;
   if ('hard_days_hard' in out) out.hard_days_hard = out.hard_days_hard !== false;
   if ('custom_rule' in out) out.custom_rule = String(out.custom_rule || '').slice(0, 160);
+  if ('fueling_cues_enabled' in out) out.fueling_cues_enabled = out.fueling_cues_enabled !== false;
+  if ('caffeine_enabled' in out) out.caffeine_enabled = out.caffeine_enabled !== false;
+  if ('caffeine_cutoff_hour' in out) {
+    const h = Number(out.caffeine_cutoff_hour);
+    out.caffeine_cutoff_hour = Number.isFinite(h) ? Math.max(0, Math.min(23, Math.round(h))) : 12;
+  }
+  const hhmm = (v, fallback) =>
+    /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(v || '')) ? String(v) : fallback;
+  if ('target_bedtime' in out) out.target_bedtime = hhmm(out.target_bedtime, '23:00');
+  if ('target_wake_time' in out) out.target_wake_time = hhmm(out.target_wake_time, '06:30');
   return out;
 }
 
@@ -227,6 +259,21 @@ function validatePlan(plan, env, prefs, weekStart) {
       if (s.type === 'calisthenics') calisthenics++;
       if (split ? !SLOTS.includes(s.slot) : s.slot != null && !SLOTS.includes(s.slot)) {
         errors.push(`${d.date}: ${s.type} needs slot morning|evening`);
+      }
+      if (s.slot === 'evening' && env.pm_finish_by) {
+        if (!s.finish_by) {
+          errors.push(`${d.date}: evening ${s.type} needs finish_by ${env.pm_finish_by}`);
+        } else if (s.finish_by !== env.pm_finish_by) {
+          errors.push(
+            `${d.date}: finish_by ${s.finish_by} must be ${env.pm_finish_by} (2.5-3 h before bed)`,
+          );
+        }
+      }
+      if (s.caffeine_allowed === true && !C.sessionCaffeineAllowed(s.slot, s.intensity, {
+        policy: env.ergogenic_policy,
+        valley: Boolean(env.wave && env.wave.is_valley_week),
+      })) {
+        errors.push(`${d.date}: caffeine not allowed on this session`);
       }
     }
     // Double day: two sessions cannot share a slot, and two heavy sessions in
@@ -466,6 +513,16 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
     const runSlot = split ? (isDouble && order === 'strength_am_run_pm' ? 'evening' : 'morning') : null;
     const calSlot = split ? (isDouble && order === 'strength_am_run_pm' ? 'morning' : 'evening') : null;
 
+    const sessionCaffeine = (slot, intensity) =>
+      C.sessionCaffeineAllowed(slot, intensity, {
+        policy: env.ergogenic_policy,
+        valley: Boolean(env.wave && env.wave.is_valley_week),
+      });
+    const fuelingCueFor = (slot, intensity, minutes) =>
+      C.fuelingCue(slot, intensity, minutes, {
+        policy: env.ergogenic_policy,
+        valley: Boolean(env.wave && env.wave.is_valley_week),
+      });
     if (isRace) {
       sessions.push({
         type: 'run',
@@ -488,6 +545,10 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
         rationale: 'Race day is the one hard run; everything else supports it.',
         evidence_ref: 'Seiler 2010',
         ...(split ? { slot: 'morning' } : {}),
+        caffeine_allowed: sessionCaffeine('morning', 'race'),
+        ...(fuelingCueFor('morning', 'race', race.distance_km ? race.distance_km * 6 : 120)
+          ? { fueling_cue: fuelingCueFor('morning', 'race', race.distance_km ? race.distance_km * 6 : 120) }
+          : {}),
       });
     }
 
@@ -522,6 +583,11 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
           : 'Easy volume builds aerobic base without adding strain (Seiler 80/20).',
         evidence_ref: 'Seiler 2010',
         ...(runSlot ? { slot: runSlot } : {}),
+        ...(runSlot === 'evening' ? { finish_by: env.pm_finish_by } : {}),
+        caffeine_allowed: sessionCaffeine(runSlot, isLong ? 'long_easy' : isQuality ? 'threshold' : 'easy'),
+        ...(fuelingCueFor(runSlot, isLong ? 'long_easy' : isQuality ? 'threshold' : 'easy', Math.round(km * 7))
+          ? { fueling_cue: fuelingCueFor(runSlot, isLong ? 'long_easy' : isQuality ? 'threshold' : 'easy', Math.round(km * 7)) }
+          : {}),
       });
     }
     if (isCal) {
@@ -547,6 +613,7 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
           : 'Cook/Silbernagel: heavy-slow progressive loading beats high-rep burnouts.',
         evidence_ref: isDouble ? 'Gabbett 2016' : 'Cook & Silbernagel',
         ...(calSlot ? { slot: calSlot } : {}),
+        ...(calSlot === 'evening' ? { finish_by: env.pm_finish_by } : {}),
       });
     }
     // Mobility never buys a rest day: a full rest day stays empty, daily
@@ -570,6 +637,7 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
           rationale: 'Milewski: keep mobility/bodywork when trimming load.',
           evidence_ref: 'Milewski 2014',
           ...(split ? { slot: openSlot } : {}),
+          ...(openSlot === 'evening' ? { finish_by: env.pm_finish_by } : {}),
         });
       } else if (sessions.length) {
         sessions[0].details = `${sessions[0].details} · mobility: ${mobilityText}`;
@@ -735,8 +803,14 @@ function buildMessages(ctx, env, prefs, violations) {
       current_week: ctx.current_week || null,
       aimed_race_pace: ctx.aimed_race_pace || null,
       lower_body_strength: env.lower_body_strength || 'progression',
+      wave: ctx.wave || null,
+      running_iq: ctx.running_iq || null,
+      sleep_quality: ctx.current_week?.sleep_quality || null,
+      ergogenic_policy: env.ergogenic_policy || null,
+      pm_finish_by: env.pm_finish_by || null,
+      target_bedtime: env.target_bedtime || null,
+      target_wake_time: env.target_wake_time || null,
     },
-    preferences: prefs,
     custom_rule: String(prefs.custom_rule || '').slice(0, 160) || null,
     session_shape:
       'every day has day_intensity hard|easy|rest; every session has session_id, and slot morning|evening when the day has two sessions',
@@ -843,6 +917,9 @@ async function generate(device, opts = {}) {
   }
 
   plan.block_phase = ctx.block_phase || 'base';
+  plan.wave = ctx.wave || null;
+  plan.running_iq = ctx.running_iq || null;
+  plan.ergogenic_policy = env.ergogenic_policy || null;
   plan.target_event = ctx.target_event || null;
   plan.aimed_race_pace = ctx.aimed_race_pace || null;
   plan.lower_body_strength = env.lower_body_strength || 'progression';
@@ -862,6 +939,10 @@ async function generate(device, opts = {}) {
       current_week: ctx.current_week || null,
       future_events: ctx.future_events || [],
       lower_body_strength: env.lower_body_strength || 'progression',
+      wave: ctx.wave || null,
+      running_iq: ctx.running_iq || null,
+      sleep_quality: ctx.current_week?.sleep_quality || null,
+      ergogenic_policy: env.ergogenic_policy || null,
     },
     context: {
       vdot: ctx.vdot,
@@ -875,6 +956,11 @@ async function generate(device, opts = {}) {
     },
   };
   store.append('ai_weekly_plans', device, [record]);
+  if (ctx.wave) {
+    store.append('planner_wave', device, [
+      { week_start: weekStart, ...ctx.wave, created_at: Math.floor(Date.now() / 1000) },
+    ]);
+  }
   return { plan: record, cached: false };
 }
 

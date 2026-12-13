@@ -292,6 +292,15 @@ async function buildContext(device, opts = {}) {
   };
 
   // Aimed pace never replaces physiology paces; it is carried alongside them.
+  currentWeek.sleep_quality = sleepQualityStats(a30.sleepNights, 7, todayIso);
+  previousMonth.sleep_quality_28d = sleepQualityStats(a30.sleepNights, 28, todayIso);
+  const weightKg = Number(endurance.getProfile().weight_kg) || null;
+  const wave = waveState(store, device, weekStartIso, {
+    sleep14Min: sleep14,
+    soreness: recentPain?.soreness ?? null,
+  });
+  const runningIq = require('./running-iq').coachingContext(device);
+
   const aimedRacePace =
     periodization.target_event?.aimed_pace_s_km ??
     periodization.target_event?.predicted_pace_s_km ??
@@ -315,6 +324,9 @@ async function buildContext(device, opts = {}) {
     aimed_race_pace: aimedRacePace
       ? { s_per_km: aimedRacePace, source: aimedSource }
       : null,
+    weight_kg: weightKg,
+    wave,
+    running_iq: runningIq,
     vdot,
     paces,
     ctl: latest.pmc?.run_ctl ?? null,
@@ -394,6 +406,149 @@ function blockPhase(weekStart, events = []) {
   };
 }
 
+function minutesOfDay(tsSec, tzOffsetS = 8 * 3600) {
+  const d = new Date((Number(tsSec) + tzOffsetS) * 1000);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
+function hhmmToMinutes(v) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(v || '').trim());
+  return m ? (Number(m[1]) % 24) * 60 + Math.min(59, Number(m[2])) : null;
+}
+
+function minutesToHHMM(mins) {
+  const v = ((Math.round(mins) % 1440) + 1440) % 1440;
+  return String(Math.floor(v / 60)).padStart(2, '0') + ':' + String(v % 60).padStart(2, '0');
+}
+
+function stddev(values) {
+  if (!values.length) return null;
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const varsum = values.reduce((a, b) => a + (b - mean) * (b - mean), 0) / values.length;
+  return Math.round(Math.sqrt(varsum) * 10) / 10;
+}
+
+/** Sleep architecture for the last N nights, from the band's stage logs. */
+function sleepQualityStats(nights, days, todayIso) {
+  const cutoff = new Date(Date.parse(todayIso + 'T00:00:00Z') - days * 86400000)
+    .toISOString()
+    .slice(0, 10);
+  const rows = (nights || []).filter((n) => n.date >= cutoff && n.endTs);
+  if (!rows.length) {
+    return {
+      nights: 0,
+      avg_sleep_min: null,
+      deep_pct: null,
+      rem_pct: null,
+      avg_awake_min: null,
+      bedtime_consistency_sd_min: null,
+      sleep_quality_flag: 'watch',
+    };
+  }
+  const asleep = rows.map((n) => Number(n.asleep) || 0);
+  const total = asleep.reduce((a, b) => a + b, 0);
+  const sum = (k) => rows.reduce((a, n) => a + (Number(n[k]) || 0), 0);
+  const onsets = rows
+    .map((n) => minutesOfDay(n.startTs))
+    .map((m) => (m > 720 ? m - 1440 : m)); // nights start after noon
+  const avg = Math.round(total / rows.length);
+  const sd = stddev(onsets);
+  const flag = avg < 360 ? 'debt' : sd != null && sd > 45 ? 'watch' : avg < 390 ? 'watch' : 'good';
+  return {
+    nights: rows.length,
+    avg_sleep_min: avg,
+    deep_pct: total ? Math.round((sum('deep') / total) * 100) : null,
+    rem_pct: total ? Math.round((sum('rem') / total) * 100) : null,
+    avg_awake_min: Math.round((sum('awake') / rows.length) * 10) / 10,
+    bedtime_consistency_sd_min: sd,
+    sleep_quality_flag: flag,
+  };
+}
+
+/** 3:1 load waves, tightened to 2:1 after a rough block. */
+function waveState(store, device, weekStartIso, { sleep14Min, soreness }) {
+  const tight =
+    (sleep14Min != null && sleep14Min < 360) ||
+    (soreness != null && Number(soreness) >= 3);
+  const loadWeeks = tight ? 2 : 3;
+  const rows = store
+    .readAll('planner_wave', device)
+    .filter((r) => r.week_start && r.week_start < weekStartIso)
+    .sort((a, b) => (a.week_start < b.week_start ? -1 : 1));
+  let count = 0;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].is_valley_week) break;
+    count++;
+  }
+  const waveWeek = count + 1;
+  return {
+    wave_pattern: tight ? '2:1' : '3:1',
+    wave_week: waveWeek,
+    load_weeks: loadWeeks,
+    is_valley_week: waveWeek > loadWeeks,
+  };
+}
+
+/** Deterministic fueling/caffeine policy from weight + sleep state. */
+function ergogenicPolicy({ weightKg, sleepDebt, easyOnly, prefs }) {
+  const enabled = prefs.caffeine_enabled !== false;
+  const cutoff = Math.max(0, Math.min(23, Number(prefs.caffeine_cutoff_hour ?? 12)));
+  const mg = weightKg ? Math.min(350, Math.round(weightKg * 3)) : null;
+  return {
+    carb_fueling: {
+      enabled: prefs.fueling_cues_enabled !== false,
+      fuel_runs_min: 60,
+      note:
+        'Carbs/isotonic gel for runs >= 60-75 min and race day; practise race fueling on Peak long runs.',
+    },
+    caffeine: {
+      enabled,
+      mg_per_kg: 3,
+      optional_dose_mg: enabled ? mg : null,
+      hard_cap_mg: 350,
+      cutoff_hour: cutoff,
+      allowed_slots: ['morning'],
+      allowed_intensities: ['threshold', 'interval', 'long_easy', 'race'],
+      blocked_reason: !enabled
+        ? 'disabled'
+        : easyOnly
+          ? 'easy_only'
+          : sleepDebt
+            ? 'sleep_debt'
+            : null,
+    },
+    evidence:
+      'No exogenous ketones or unproven supplements. Caffeine is optional, never mandatory, and never an untested race-day dose.',
+  };
+}
+
+function caffeineAllowed(policy, session, { valley = false } = {}) {
+  const c = policy?.caffeine || {};
+  if (!c.enabled || valley || c.blocked_reason) return false;
+  if (session?.slot !== 'morning') return false;
+  return (c.allowed_intensities || []).includes(session?.intensity);
+}
+
+/** Session-shaped wrappers used by the planner and the validator. */
+function sessionCaffeineAllowed(slot, intensity, { policy, valley = false } = {}) {
+  return caffeineAllowed(policy, { slot, intensity }, { valley });
+}
+
+/** One-line fueling cue for runs >= the policy threshold (and race day). */
+function fuelingCue(slot, intensity, minutes, { policy, valley = false } = {}) {
+  const carb = policy?.carb_fueling;
+  if (!carb || carb.enabled === false || valley) return null;
+  const heavy = ['threshold', 'interval', 'long_easy', 'race'].includes(intensity);
+  if (!heavy && intensity !== 'race') return null;
+  if (Number(minutes) < carb.fuel_runs_min && intensity !== 'race') return null;
+  const caf = policy?.caffeine || {};
+  const note =
+    sessionCaffeineAllowed(slot, intensity, { policy, valley }) && caf.optional_dose_mg
+      ? ` · optional caffeine ${caf.optional_dose_mg} mg, before start`
+      : '';
+  return `Carbs: 30-60 g/h isotonic gel from 45-60 min${note}`;
+}
+
 /**
  * Hard envelope. Every rule here is deterministic and testable.
  */
@@ -424,6 +579,7 @@ function computeEnvelope(ctx, prefs = {}) {
   // Periodisation overrides the generic cap. A race is a fixed commitment, so
   // race-week limits only the training around it.
   const block = ctx.block_phase || 'base';
+  const wave = ctx.wave || null;
   const pm = ctx.previous_month || {};
   const avg4 = Number(pm.avg_km_4w) || avg;
   const baseCap = cap;
@@ -449,6 +605,11 @@ function computeEnvelope(ctx, prefs = {}) {
     }
     lowerBody = 'maintenance';
   }
+  // A planned valley is a 20-25% cut even when TSB looks fresh: adaptation is
+  // where the block is absorbed, and it is what makes an N=1 trial readable.
+  if (wave?.is_valley_week) {
+    cap = Math.max(4, Math.round(cap * 0.78 * 10) / 10);
+  }
   const lockedRestDays = (prefs.rest_days || []).filter((d) => DAYS.includes(d));
   // Rest is a contract, not a suggestion: at least min_rest_days full rest
   // days, and locked rest days can only raise that floor.
@@ -458,9 +619,10 @@ function computeEnvelope(ctx, prefs = {}) {
   );
   const restTarget = Math.max(lockedRestDays.length, minRestDays);
   const activeDays = Math.max(1, 7 - restTarget);
-  const qualityDays = (prefs.quality_days || [])
+  let qualityDays = (prefs.quality_days || [])
     .filter((d) => DAYS.includes(d))
     .filter((d) => !lockedRestDays.includes(d));
+  if (wave?.is_valley_week) qualityDays = qualityDays.slice(0, 1);
   // Same rest layout the deterministic fallback builds: extra rest days sit at
   // the end of the unlocked week, so the long run closes the active block.
   const unlockedDays = DAYS.filter((d) => !lockedRestDays.includes(d));
@@ -536,6 +698,22 @@ function computeEnvelope(ctx, prefs = {}) {
       : 'auto',
     hard_days_hard: prefs.hard_days_hard !== false,
     race,
+    wave,
+    sleep_quality: ctx.current_week?.sleep_quality || null,
+    ergogenic_policy: ergogenicPolicy({
+      weightKg: ctx.weight_kg,
+      sleepDebt:
+        ctx.current_week?.sleep_quality?.sleep_quality_flag === 'debt' ||
+        (ctx.sleep14_min != null && ctx.sleep14_min < 360),
+      easyOnly: intensityGate === 'easy_only',
+      prefs,
+    }),
+    pm_finish_by: minutesToHHMM(
+      (hhmmToMinutes(prefs.target_bedtime || '23:00') ?? 1380) - 165,
+    ),
+    target_bedtime: prefs.target_bedtime || '23:00',
+    target_wake_time: prefs.target_wake_time || '06:30',
+    running_iq: ctx.running_iq || null,
     // Rest days remove slots, so the achievable counts shrink with them. Heavy
     // strength needs its own day or a hard run day (hard days hard).
     runs_per_week: runsCap,
@@ -558,4 +736,12 @@ module.exports = {
   racePhase,
   blockPhase,
   isoDate,
+  sleepQualityStats,
+  waveState,
+  ergogenicPolicy,
+  caffeineAllowed,
+  sessionCaffeineAllowed,
+  fuelingCue,
+  minutesToHHMM,
+  hhmmToMinutes,
 };
