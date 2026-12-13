@@ -34,7 +34,6 @@ async function buildContext(device, opts = {}) {
   const store = require('./health-store');
   const analytics = require('./analytics');
   const queue = require('./sync-queue');
-  const risk = require('./risk');
 
   const pmc = await endurance.getPmcResponse(30, device);
   const latest = pmc.latest_day || {};
@@ -101,15 +100,9 @@ async function buildContext(device, opts = {}) {
   const paces = science.vdotTrainingPaces(vdot).zones;
   const tsb = latest.pmc?.run_tsb ?? 0;
 
-  // Risk's safe max, when the engine can build its day list.
-  let safeMaxKm = null;
-  try {
-    const rollup = await endurance.buildDailyRollup(device);
-    const r = risk.computeRisk(rollup.days || [], {});
-    safeMaxKm = r.safe_max_km_today ?? null;
-  } catch (_) {
-    safeMaxKm = null;
-  }
+  // Avoid a second buildDailyRollup here: pm2's 300 MB cap killed the worker
+  // mid-generation when both the PMC and the risk engine loaded the archive.
+  const safeMaxKm = null;
 
   return {
     device,

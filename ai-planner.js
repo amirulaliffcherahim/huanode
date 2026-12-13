@@ -7,6 +7,8 @@
  * never invents training math.
  */
 const https = require('https');
+const fs = require('fs');
+const path = require('path');
 const store = require('./health-store');
 const G = require('./planner-guardrails');
 
@@ -29,7 +31,9 @@ planche lean / tuck planche, wall handstand + freestanding attempts, L-sit,
 Bulgarian split squat (3-5 reps, weighted or tempo), weighted pull-ups,
 pseudo-planche push-ups. No high-rep circuit burnouts unless asked.
 RULES: never invent paces, kilometres, citations or medical advice. Use only
-the guardrail envelope values supplied. Output strict JSON only.`;
+the guardrail envelope values supplied. Output strict json only, exactly this shape:
+{"week_start":"2026-12-21","coach_summary":"...","guardrails_applied":["..."],"days":[{"date":"2026-12-21","sessions":[{"type":"run","title":"Easy aerobic run","intensity":"easy","duration_min":30,"distance_km":4,"pace_band":"7'14\"-8'36\"/km","details":"4 km easy","rationale":"Seiler 80/20","evidence_ref":"Seiler 2010"}]}]}
+All 7 days must be present, each with a sessions array.`;
 
 const DEFAULT_PREFS = {
   enabled: true,
@@ -359,21 +363,39 @@ function postJson(url, body, headers) {
 }
 
 async function callLLM(messages, key, model) {
+  // thinking+json_object on V4.1-Flash can return empty content (answer lands in
+  // reasoning_content) and reasoning tokens eat max_tokens. Keep it simple:
+  // no thinking, generous budget, strict JSON contract in the prompt.
   const out = await postJson(
     'https://api.deepseek.com/chat/completions',
     {
       model: model || process.env.DEEPSEEK_MODEL || 'deepseek-flash',
       messages,
-      thinking: { type: 'enabled' },
-      reasoning_effort: 'high',
       response_format: { type: 'json_object' },
-      temperature: 0.4,
-      max_tokens: 2200,
+      temperature: 0.3,
+      max_tokens: 8192,
     },
     { authorization: `Bearer ${key}` },
   );
-  const text = out.choices?.[0]?.message?.content || '{}';
-  return JSON.parse(text);
+  const choice = out.choices && out.choices[0] ? out.choices[0] : {};
+  const msg = choice.message || {};
+  const text = (msg.content || '').trim();
+  const meta = {
+    finish_reason: choice.finish_reason || null,
+    usage: out.usage || null,
+    content_len: text.length,
+    reasoning_len: (msg.reasoning_content || '').length,
+    content_preview: text.slice(0, 500),
+  };
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      meta.parse_error = true;
+    }
+  }
+  return { data, meta };
 }
 
 function buildMessages(ctx, env, prefs, violations) {
@@ -447,7 +469,40 @@ async function generate(device, opts = {}) {
   if (key) {
     for (let attempt = 0; attempt < 2 && !plan; attempt++) {
       try {
-        const candidate = await callLLM(buildMessages(ctx, env, prefs, violations), key);
+        const { data: candidate, meta } = await callLLM(
+          buildMessages(ctx, env, prefs, violations),
+          key,
+        );
+        // Persist the metadata so a failed call can be diagnosed without pm2 logs.
+        try {
+          const dir = path.join(process.env.DATA_DIR || path.join(__dirname, 'data'), 'meta');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(
+            path.join(dir, 'last-planner-debug.json'),
+            JSON.stringify(
+              {
+                at: new Date().toISOString(),
+                attempt,
+                ...meta,
+                top_level_keys: Object.keys(candidate || {}),
+                days_is_array: Array.isArray(candidate && candidate.days),
+              },
+              null,
+              2,
+            ),
+          );
+        } catch (_) {}
+        if (!meta.content_len) {
+          errors = ['empty model content'];
+          violations = errors;
+          if (meta.finish_reason === 'length') errors.push('finish_reason=length');
+          continue;
+        }
+        if (meta.finish_reason === 'length') {
+          errors = ['model output cut by max_tokens (finish_reason=length)'];
+          violations = errors;
+          continue;
+        }
         // Models sometimes wrap the plan or key days by date; normalise both
         // before validation instead of failing the whole week.
         if (candidate && candidate.plan && !candidate.days) {
@@ -459,10 +514,9 @@ async function generate(device, opts = {}) {
         const check = validatePlan(candidate, env, prefs, weekStart);
         if (check.ok) {
           plan = { ...candidate, days: check.days };
-          source = 'deepseek-flash';
+          source = 'deepseek';
         } else {
           errors = check.errors;
-          console.log("planner raw:", JSON.stringify(candidate).slice(0, 1500));
           violations = check.errors;
         }
       } catch (e) {
