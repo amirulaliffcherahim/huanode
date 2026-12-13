@@ -93,6 +93,17 @@ test('deterministic week alternates run and strength days', () => {
   assert.strictEqual(roles[0], 'run');
 });
 
+test('5-6 runs with a locked rest day still validate inside the cap', () => {
+  for (const runs of [4, 5, 6]) {
+    const tightPrefs = { ...prefs, runs_per_week: runs, rest_days: ['Wed'], calisthenics_per_week: 3 };
+    const env = G.computeEnvelope(fakeCtx, tightPrefs);
+    const plan = ai.deterministicPlan(fakeCtx, env, tightPrefs, fakeCtx.weekStart);
+    const check = ai.validatePlan(plan, env, tightPrefs, fakeCtx.weekStart);
+    assert.deepStrictEqual(check.errors, [], runs + ' runs: ' + check.errors);
+    assert.ok(check.totalKm <= env.max_weekly_km + 0.01, `${runs}: ${check.totalKm} > ${env.max_weekly_km}`);
+  }
+});
+
 test('validator rejects quality under easy_only and over-cap volume', () => {
   const env = G.computeEnvelope(
     { ...fakeCtx, recentPain: { site: 'achilles', soreness: 4 } },

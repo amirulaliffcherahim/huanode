@@ -189,10 +189,16 @@ function computeEnvelope(ctx, prefs = {}) {
       interval: ctx.paces.I.adjusted_sec_per_km,
     },
     quality_days: intensityGate === 'easy_only' ? [] : qualityDays,
-    runs_per_week: Math.min(Math.max(Number(prefs.runs_per_week) || 4, 2), 6),
+    // A locked rest day removes the slot, so the achievable counts shrink.
+    runs_per_week: Math.min(
+      Math.max(Number(prefs.runs_per_week) || 4, 2),
+      6,
+      7 - (prefs.rest_days || []).length,
+    ),
     calisthenics_per_week: Math.min(
       Math.max(Number(prefs.calisthenics_per_week) || 3, 0),
       5,
+      7 - (prefs.rest_days || []).length,
     ),
   };
 }

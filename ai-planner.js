@@ -190,7 +190,11 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
   }
   const chosen = slots.filter((s) => s.role === 'run');
   const longIdx = chosen[chosen.length - 1]?.i ?? 6;
-  const perRun = Math.max(2, Math.round((env.max_weekly_km / Math.max(1, chosen.length)) * 10) / 10);
+  // Floor, never round up: 4 runs at 6.75 must not report 27.2 vs a 27 cap.
+  const perRun = Math.max(
+    2,
+    Math.floor((env.max_weekly_km / Math.max(1, chosen.length)) * 10) / 10,
+  );
 
   const calisthenicsDays = slots.filter((s) => s.role === 'calisthenics');
 
@@ -205,7 +209,7 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
       // never a fixed 45 % that could push the total over the envelope.
       const remaining = Math.max(
         2,
-        Math.round((env.max_weekly_km - perRun * (chosen.length - 1)) * 10) / 10,
+        Math.floor((env.max_weekly_km - perRun * (chosen.length - 1)) * 10) / 10,
       );
       const km = isLong
         ? Math.min(env.max_single_run_km, remaining)
@@ -275,6 +279,34 @@ function deterministicPlan(ctx, env, prefs, weekStart) {
     }
     return { date, label, sessions };
   });
+
+  // Too many runs and too few non-run days (5-6 runs, locked rest day): attach
+  // a short strength block to run days so the requested count is still met.
+  const caliShort = Math.max(
+    0,
+    env.calisthenics_per_week -
+      days.reduce(
+        (n, d) => n + d.sessions.filter((s) => s.type === 'calisthenics').length,
+        0,
+      ),
+  );
+  let added = 0;
+  for (const d of days) {
+    if (added >= caliShort) break;
+    if (!d.sessions.some((s) => s.type === 'run')) continue;
+    if (d.sessions.some((s) => s.type === 'calisthenics')) continue;
+    d.sessions.push({
+      type: 'calisthenics',
+      title: 'Short strength after run',
+      intensity: 'strength',
+      duration_min: 20,
+      details:
+        '2-3 sets: planche lean 3x15s · Bulgarian split squat 2x5/leg · pull-ups 2x4',
+      rationale: 'Gabbett: stack strength after the run so easy days stay easy.',
+      evidence_ref: 'Gabbett 2016',
+    });
+    added++;
+  }
 
   return {
     week_start: weekStart,
