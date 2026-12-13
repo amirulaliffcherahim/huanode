@@ -560,11 +560,13 @@ function sessionDoneRows(device) {
   );
 }
 
-function setSessionDone(device, { date, title, done }) {
-  if (!date || !title) return { ok: false, error: 'date and title required' };
-  store.append('planner_session_done', device, [
-    { date, title, done: done !== false, updatedAt: Math.floor(Date.now() / 1000) },
-  ]);
+function setSessionDone(device, { date, title, session_id, done }) {
+  if (!session_id && (!date || !title)) {
+    return { ok: false, error: 'session_id or date+title required' };
+  }
+  const row = { date, title, done: done !== false, updatedAt: Math.floor(Date.now() / 1000) };
+  if (session_id) row.session_id = session_id;
+  store.append('planner_session_done', device, [row]);
   return { ok: true };
 }
 
@@ -668,4 +670,6 @@ module.exports = {
   cronTick,
   health,
   buildMessages,
+  sessionDoneRows,
+  setSessionDone,
 };
